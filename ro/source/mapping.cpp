@@ -396,6 +396,11 @@ Result mapAtFreeAddress(Handle process, const RoImageRequest& request, RoLoadedI
                 *out_destination = candidate;
                 return 0;
             }
+            // A guard-page query can fail at a free-region boundary even
+            // though a later candidate is suitable. Treat InvalidAddress as
+            // an unsuitable candidate and continue the search.
+            if (!retry && rc == RoResult_InvalidAddress)
+                retry = true;
             if (!retry)
                 return rc;
 

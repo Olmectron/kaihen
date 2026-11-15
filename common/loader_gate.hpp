@@ -128,6 +128,19 @@ class LoaderGate {
         return rc;
     }
 
+    /// Reads the session without changing it. ready is true when park() can
+    /// run now; parked is true when a previous park is still installed and
+    /// must be restored before parking again.
+    Result parkState(bool& ready, bool& parked) {
+        ready = false;
+        parked = false;
+        LoaderSessionView view;
+        R_TRY(inspectIdentity(view));
+        parked = view.wait == config_.park;
+        ready = view.wait == config_.original_wait && idle(view);
+        R_SUCCEED();
+    }
+
     Result inspectForPark() {
         LoaderSessionView view;
         R_TRY(inspect(view, false));

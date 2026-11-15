@@ -31,6 +31,13 @@ struct CodeMountRequest {
     /// True when the request is OpenCodeFileSystem on the domain root object
     /// root_id; the arguments are then valid.
     bool open_code;
+    /// Diagnostic fields for every HIPC/CMIF request, including the ones that
+    /// are not OpenCodeFileSystem on root_id.
+    u32 hipc_type;
+    bool send_message;
+    u32 object_id;
+    u32 command_id;
+    u32 header_magic;
     CodeMountArguments arguments;
 };
 
@@ -46,6 +53,7 @@ inline Result decodeCodeMountRequest(const u8 request[LoaderRequestSize], u64 ro
     out = {};
     u8* message = const_cast<u8*>(request);
     const HipcParsedRequest parsed = hipcParseRequest(message);
+    out.hipc_type = parsed.meta.type;
     if (parsed.meta.type != CmifCommandType_Request &&
         parsed.meta.type != CmifCommandType_RequestWithContext) {
         return 0;
@@ -62,7 +70,11 @@ inline Result decodeCodeMountRequest(const u8 request[LoaderRequestSize], u64 ro
     CmifInHeader header;
     __builtin_memcpy(&domain, data, sizeof(domain));
     __builtin_memcpy(&header, data + sizeof(domain), sizeof(header));
-    if (domain.type != CmifDomainRequestType_SendMessage || domain.object_id != root_id ||
+    out.send_message = domain.type == CmifDomainRequestType_SendMessage;
+    out.object_id = domain.object_id;
+    out.command_id = header.command_id;
+    out.header_magic = header.magic;
+    if (!out.send_message || domain.object_id != root_id ||
         header.magic != CMIF_IN_HEADER_MAGIC ||
         header.command_id != FsProxyForLoaderCommand_OpenCodeFileSystem) {
         return 0;

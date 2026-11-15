@@ -30,6 +30,13 @@ Result roControlAdopt(Handle copied_session, u64* out_hen_pid) {
     return 0;
 }
 
+Result roControlGameStatus(HenGameStatus* out) {
+    if (!g_hen_control_ready || !out) {
+        return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    }
+    return henGetGameStatus(&g_hen_control, out);
+}
+
 Result roControlCreateHomebrewSession(Handle process, Handle* out_client) {
     if (!g_hen_control_ready) {
         return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
