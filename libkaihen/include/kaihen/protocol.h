@@ -10,7 +10,7 @@
 #include <switch/types.h>
 
 /// The version of HEN's protocol, in HenStatus::protocol_version.
-#define HEN_PROTOCOL_VERSION 6
+#define HEN_PROTOCOL_VERSION 7
 
 #define HEN_PLUGIN_NAME_SIZE 64
 #define HEN_MAX_PLUGINS 16
@@ -45,6 +45,10 @@ typedef enum {
     /// Publishes several ranges in one request. Input: destination and range
     /// count; send buffers contain KaihenJitRange[] and concatenated bytes.
     KaihenRoCommand_PublishJitRanges = 65015,
+    /// Unloads all NROs of the session: the program and the shared libraries
+    /// that the loader or the program loaded for it. hbloader sends it when
+    /// a program returns. The reply value is the number of NROs unloaded.
+    KaihenRoCommand_ReleaseNros = 65016,
 } KaihenRoCommand;
 
 /// A byte range within a JIT mapping. Payload bytes follow range order.
@@ -86,6 +90,10 @@ typedef enum {
     HenHomebrewCommand_GetPluginName = 21,
     /// Takes HenPluginName and returns a new plugin session by COPY.
     HenHomebrewCommand_OpenPlugin = 22,
+    /// Returns a new clone of HEN's fsp-ldr root by COPY. The loader passes
+    /// it to Switch 2 programs as their fsp-ldr override. Every clone shares
+    /// the root's object: a client must not send SetCurrentProcess on it.
+    HenHomebrewCommand_GetLoaderRoot = 23,
 } HenHomebrewCommand;
 
 /// The reply of HenHomebrewCommand_GetStatus.
