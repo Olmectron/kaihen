@@ -407,6 +407,23 @@ void checkNames() {
     meta[MetaFlagsOffset] = 1;
     meta[3] = 'B';
     expect(!isDonorPolicy(meta, sizeof(meta)), "not META");
+
+    expect(isTitleDonorName("0100000000010000.nsp"), "a per-title donor name");
+    expect(!isTitleDonorName("0100000000010000.NSP"), "an uppercase suffix");
+    expect(!isTitleDonorName("010000000001000g.nsp"), "a non-hex digit");
+    expect(!isTitleDonorName("010000000001000.nsp"), "15 digits");
+    expect(!isTitleDonorName("01000000000100000.nsp"), "17 digits");
+    expect(!isTitleDonorName("default.nsp"), "the shared donor");
+    expect(!isTitleDonorName("0100000000010000.nsp.part"), "a part file");
+
+    char stamp[DonorStampSize] = {};
+    writeDonorStamp(stamp, 0x1a2b3c4d);
+    const char expected[] = "kaihen-donor-v1 1a2b3c4d\n";
+    static_assert(sizeof(expected) - 1 == DonorStampSize);
+    expect(!std::memcmp(stamp, expected, DonorStampSize), "stamp text");
+    writeDonorStamp(stamp, 0);
+    const char zero[] = "kaihen-donor-v1 00000000\n";
+    expect(!std::memcmp(stamp, zero, DonorStampSize), "zero stamp text");
 }
 
 } // namespace

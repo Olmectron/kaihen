@@ -119,6 +119,9 @@ class GameArm {
     /// A default donor build has started in this HEN session; there is never
     /// a second one.
     bool donor_build_tried_ = false;
+    /// The donor directory matched the hbloader when HEN started, so stale
+    /// donors have been cleared.
+    bool donor_stamp_ready_ = false;
     std::optional<Switch1DonorBuild> donor_build_;
     /// When an armed Switch 1 launch was first seen without its code mount.
     u64 code_closed_tick_ = 0;

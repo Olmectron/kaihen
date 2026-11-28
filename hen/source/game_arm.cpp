@@ -3,6 +3,7 @@
 #include <switch.h>
 #include "game_arm.hpp"
 #include "game_title.hpp"
+#include "log.hpp"
 #include "../../common/package.hpp"
 #include "../../common/result.hpp"
 #include "../../libkaihen/source/cmif_server.hpp"
@@ -18,7 +19,7 @@ constexpr Result ProcessNotFound = MAKERESULT(15, 1);
 constexpr Result PathNotFound = MAKERESULT(2, 1);
 constexpr u32 NativeNpadRevision = 5;
 constexpr char GamePackagePath[] = "@Sdcard:/kaihen/bin/game/exefs.nsp";
-constexpr char GameMainPath[] = "/kaihen/bin/game/main";
+constexpr const char* GameMainPath = ounce::game::HbloaderFile;
 constexpr char GamePolicyPath[] = "/kaihen/bin/game/main.npdm";
 constexpr char GamePackageFile[] = "/kaihen/bin/game/exefs.nsp";
 /// The first launch tries to capture the game's policy this many times, once
@@ -162,6 +163,12 @@ Result GameArm::start(Handle filesystem_root, Handle bootstrap_process) {
         return rc;
     }
     R_TRY(initializeInput());
+    const Result stamp_rc = refreshDonorStamp(filesystem_root);
+    donor_stamp_ready_ = R_SUCCEEDED(stamp_rc);
+    trace_.write(GameTracePoint_DonorStamp, stamp_rc);
+    if (R_FAILED(stamp_rc)) {
+        hen::logWrite("hen donor stamp failed rc=0x%x", static_cast<unsigned>(stamp_rc));
+    }
     filesystem_root_ = filesystem_root;
     svcCloseHandle(bootstrap_process);
     started_ = true;
@@ -510,6 +517,18 @@ Result GameArm::receiveGameMount() {
     // title needs a donor built from a Switch 1 ExeFS: its own, or else the
     // shared default donor. A title with neither starts stock.
     const bool switch1 = ounce::game::isSwitch1Application(active_title_);
+    if (switch1 && !donor_stamp_ready_) {
+        // The start-time sweep failed (an SD error, or a stamp that could not
+        // be read). Retry before any donor is opened; a donor built with a
+        // different hbloader must not be used.
+        const Result stamp_rc = refreshDonorStamp(filesystem_root_);
+        donor_stamp_ready_ = R_SUCCEEDED(stamp_rc);
+        trace_.write(GameTracePoint_DonorStamp, stamp_rc);
+        if (R_FAILED(stamp_rc)) {
+            hen::logWrite("hen donor stamp retry failed rc=0x%x",
+                          static_cast<unsigned>(stamp_rc));
+        }
+    }
     if (switch1) {
         // A Switch 1 title never supplies a native policy.
         capture_pending_ = false;
@@ -522,14 +541,22 @@ Result GameArm::receiveGameMount() {
     const ounce::game::Switch1PackagePath switch1_package(active_title_);
     const char* package_path = switch1 ? switch1_package.text : GamePackagePath;
     package_.emplace(*memory_, filesystem_root_);
-    rc = package_->open(package_path, current_mount_);
     u32 package_kind = 0;
-    if (switch1 && R_FAILED(rc) && !package_->opened()) {
-        // The title's own package did not open and FS made no object. Try the
-        // shared default; PackageOpened value 2 = the default was tried, and
-        // its Result says whether it opened.
+    if (switch1 && !donor_stamp_ready_) {
+        // The donor directory could not be verified. Do not open a package
+        // that may embed another hbloader: start stock and build a donor from
+        // this title after it exits.
+        rc = PathNotFound;
         package_kind = 2;
-        rc = package_->open(ounce::game::Switch1DefaultPackagePath, current_mount_);
+    } else {
+        rc = package_->open(package_path, current_mount_);
+        if (switch1 && R_FAILED(rc) && !package_->opened()) {
+            // The title's own package did not open and FS made no object. Try
+            // the shared default; PackageOpened value 2 = the default was
+            // tried, and its Result says whether it opened.
+            package_kind = 2;
+            rc = package_->open(ounce::game::Switch1DefaultPackagePath, current_mount_);
+        }
     }
     trace_.write(GameTracePoint_PackageOpened, rc, package_kind);
     if (package_kind == 2 && R_FAILED(rc) && !package_->opened() && !donor_build_tried_) {

@@ -30,6 +30,7 @@ enum GameTracePoint : u32 {
     GameTracePoint_DonorBuildStarted = 52,
     GameTracePoint_DonorBuilt = 53,
     GameTracePoint_DonorBuildFailed = 54,
+    GameTracePoint_DonorStamp = 55,
     GameTracePoint_Fault = 0xff,
 };
 

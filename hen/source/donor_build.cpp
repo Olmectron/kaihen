@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <cstring>
+#include <switch/crypto/crc.h>
 #include "donor_build.hpp"
 #include "game_title.hpp"
+#include "log.hpp"
 #include "../../common/result.hpp"
 #include "../../common/sd_writer.hpp"
 
@@ -12,11 +14,128 @@ constexpr Result InvalidDonor = MAKERESULT(Module_Libnx, LibnxError_BadInput);
 constexpr Result PathNotFound = MAKERESULT(2, 1);
 /// FS's result for a path that already exists.
 constexpr Result PathAlreadyExists = MAKERESULT(2, 2);
-/// Most bytes one step() copies. HEN serves its IPC between steps.
+/// Most bytes one step() copies, and the buffer the hbloader hash reads
+/// through. HEN serves its IPC between steps.
 constexpr size_t DonorChunk = 0x10000;
 alignas(0x1000) u8 g_donor_chunk[DonorChunk];
 /// The title's ExeFS listing, kept off HEN's stack; one build runs at a time.
 ounce::game::DonorFile g_donor_title[ounce::game::DonorFileLimit];
+
+/// The directory holding every donor package.
+constexpr char DonorDirectory[] = "/kaihen/bin/s1";
+/// Most per-title donors one sweep deletes. A full card holds far fewer.
+constexpr u32 DonorSweepLimit = 256;
+/// Per-title donor names, copied out of the directory before any is deleted.
+char g_stale_donors[DonorSweepLimit][sizeof("0123456789abcdef.nsp")];
+
+/// CRC32 of the hbloader, read in chunks so HEN keeps a small stack.
+Result hashHbloader(FsFileSystem* sd, u32* out) {
+    FsFile file = {};
+    R_TRY(fsFsOpenFile(sd, ounce::game::HbloaderFile, FsOpenMode_Read, &file));
+    s64 size = 0;
+    Result rc = fsFileGetSize(&file, &size);
+    if (R_SUCCEEDED(rc) && size <= 0) rc = InvalidDonor;
+    u32 crc = 0;
+    u64 offset = 0;
+    while (R_SUCCEEDED(rc) && offset < static_cast<u64>(size)) {
+        u64 wanted = static_cast<u64>(size) - offset;
+        if (wanted > DonorChunk) wanted = DonorChunk;
+        u64 read = 0;
+        rc = fsFileRead(&file, static_cast<s64>(offset), g_donor_chunk, wanted,
+                        FsReadOption_None, &read);
+        if (R_SUCCEEDED(rc) && read != wanted) rc = InvalidDonor;
+        if (R_SUCCEEDED(rc)) {
+            crc = crc32CalculateWithSeed(crc, g_donor_chunk, static_cast<size_t>(wanted));
+            offset += wanted;
+        }
+    }
+    fsFileClose(&file);
+    if (R_SUCCEEDED(rc)) *out = crc;
+    return rc;
+}
+
+/// Reads the recorded stamp; PathNotFound or a short file means there is none.
+Result readStamp(FsFileSystem* sd, char (&out)[ounce::game::DonorStampSize]) {
+    FsFile file = {};
+    R_TRY(fsFsOpenFile(sd, ounce::game::Switch1DonorStampFile, FsOpenMode_Read, &file));
+    s64 size = 0;
+    Result rc = fsFileGetSize(&file, &size);
+    u64 read = 0;
+    if (R_SUCCEEDED(rc) && size == static_cast<s64>(ounce::game::DonorStampSize)) {
+        rc = fsFileRead(&file, 0, out, ounce::game::DonorStampSize, FsReadOption_None, &read);
+    } else if (R_SUCCEEDED(rc)) {
+        rc = InvalidDonor;
+    }
+    fsFileClose(&file);
+    R_UNLESS(R_SUCCEEDED(rc) && read == ounce::game::DonorStampSize,
+             R_FAILED(rc) ? rc : InvalidDonor);
+    return 0;
+}
+
+/// Deletes a regular file if it exists.
+Result deleteFileIfPresent(FsFileSystem* sd, const char* path) {
+    FsDirEntryType type = FsDirEntryType_File;
+    const Result rc = fsFsGetEntryType(sd, path, &type);
+    if (rc == PathNotFound) return 0;
+    R_TRY(rc);
+    R_UNLESS(type == FsDirEntryType_File, InvalidDonor);
+    return fsFsDeleteFile(sd, path);
+}
+
+/// Deletes the shared donor, a leftover part file, and every per-title donor.
+Result sweepDonors(FsFileSystem* sd) {
+    R_TRY(deleteFileIfPresent(sd, ounce::game::Switch1DefaultDonorFile));
+    R_TRY(deleteFileIfPresent(sd, ounce::game::Switch1DefaultDonorPart));
+
+    FsDir directory = {};
+    Result rc = fsFsOpenDirectory(sd, DonorDirectory, FsDirOpenMode_ReadFiles, &directory);
+    if (rc == PathNotFound) return 0;
+    R_TRY(rc);
+    u32 count = 0;
+    for (;;) {
+        FsDirectoryEntry entry = {};
+        s64 read = 0;
+        rc = fsDirRead(&directory, &read, 1, &entry);
+        if (R_FAILED(rc) || read == 0) break;
+        entry.name[sizeof(entry.name) - 1] = '\0';
+        if (entry.type != FsDirEntryType_File ||
+            !ounce::game::isTitleDonorName(entry.name)) {
+            continue;
+        }
+        if (count == DonorSweepLimit) {
+            rc = InvalidDonor;
+            break;
+        }
+        std::strcpy(g_stale_donors[count++], entry.name);
+    }
+    fsDirClose(&directory);
+    if (R_FAILED(rc)) return rc;
+
+    for (u32 index = 0; index < count; index++) {
+        char path[FS_MAX_PATH] = {};
+        const size_t directory_length = std::strlen(DonorDirectory);
+        std::memcpy(path, DonorDirectory, directory_length);
+        path[directory_length] = '/';
+        std::strcpy(path + directory_length + 1, g_stale_donors[index]);
+        R_TRY(fsFsDeleteFile(sd, path));
+    }
+    return 0;
+}
+
+/// Replaces the stamp file and commits it with the sweep's deletions.
+Result writeStamp(FsFileSystem* sd, const char (&stamp)[ounce::game::DonorStampSize]) {
+    R_TRY(createSdParents(sd, ounce::game::Switch1DonorStampFile));
+    R_TRY(deleteFileIfPresent(sd, ounce::game::Switch1DonorStampFile));
+    R_TRY(fsFsCreateFile(sd, ounce::game::Switch1DonorStampFile,
+                         static_cast<s64>(ounce::game::DonorStampSize), 0));
+    FsFile file = {};
+    R_TRY(fsFsOpenFile(sd, ounce::game::Switch1DonorStampFile, FsOpenMode_Write, &file));
+    Result rc = fsFileWrite(&file, 0, stamp, ounce::game::DonorStampSize, FsWriteOption_None);
+    if (R_SUCCEEDED(rc)) rc = fsFileFlush(&file);
+    fsFileClose(&file);
+    if (R_FAILED(rc)) return rc;
+    return fsFsCommit(sd);
+}
 
 /// Fails unless `path` names nothing on the SD card.
 Result checkAbsent(FsFileSystem* sd, const char* path) {
@@ -61,6 +180,33 @@ void codePath(char (&out)[FS_MAX_PATH], const char* name) {
 ounce::game::DonorPlan& donorPlanStorage() {
     static ounce::game::DonorPlan plan = {};
     return plan;
+}
+
+Result refreshDonorStamp(Handle fs_root) {
+    FsFileSystem sd = {};
+    R_TRY(openSdCardFileSystem(fs_root, &sd));
+    const auto run = [&]() -> Result {
+        u32 hash = 0;
+        R_TRY(hashHbloader(&sd, &hash));
+        char expected[ounce::game::DonorStampSize] = {};
+        ounce::game::writeDonorStamp(expected, hash);
+        char recorded[ounce::game::DonorStampSize] = {};
+        const Result stamp_rc = readStamp(&sd, recorded);
+        if (R_SUCCEEDED(stamp_rc) &&
+            !std::memcmp(recorded, expected, ounce::game::DonorStampSize)) {
+            return 0;
+        }
+        if (R_FAILED(stamp_rc) && stamp_rc != PathNotFound) {
+            hen::logWrite("donor stamp: unreadable rc=0x%x", static_cast<unsigned>(stamp_rc));
+        }
+        R_TRY(sweepDonors(&sd));
+        R_TRY(writeStamp(&sd, expected));
+        hen::logWrite("donor stamp: updated for hbloader crc=0x%08x", hash);
+        return 0;
+    };
+    const Result rc = run();
+    fsFsClose(&sd);
+    return rc;
 }
 
 Switch1DonorBuild::~Switch1DonorBuild() {

@@ -11,6 +11,13 @@
 /// The one DonorPlan a Switch1DonorBuild uses, kept off HEN's stack.
 ounce::game::DonorPlan& donorPlanStorage();
 
+/// Deletes every Switch 1 donor built with a different hbloader and records
+/// the current hbloader hash in Switch1DonorStampFile. Called once when HEN
+/// starts, so an SD update that replaces /kaihen/bin/game/main clears the
+/// donors that embedded the old hbloader. A failure leaves the donors and
+/// stamp in place; the next HEN start tries again.
+Result refreshDonorStamp(Handle fs_root);
+
 class Switch1DonorBuild {
   public:
     /// Where a build stopped, for the trace: bits 8 and up of trace().

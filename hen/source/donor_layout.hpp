@@ -122,6 +122,36 @@ constexpr bool isDonorName(const char* name) {
     return true;
 }
 
+/// The stamp records the hbloader hash the donors in a directory were built
+/// with: "kaihen-donor-v1 " and the CRC32 in lowercase hex, then a newline.
+constexpr char DonorStampPrefix[] = "kaihen-donor-v1 ";
+constexpr size_t DonorStampSize = sizeof(DonorStampPrefix) - 1 + 8 + 1;
+
+inline void writeDonorStamp(char (&out)[DonorStampSize], u32 hash) {
+    for (size_t index = 0; index < sizeof(DonorStampPrefix) - 1; index++) {
+        out[index] = DonorStampPrefix[index];
+    }
+    constexpr char Digits[] = "0123456789abcdef";
+    size_t offset = sizeof(DonorStampPrefix) - 1;
+    for (int shift = 28; shift >= 0; shift -= 4) {
+        out[offset++] = Digits[(hash >> shift) & 0xf];
+    }
+    out[offset] = '\n';
+}
+
+/// True for the per-title donor names Switch1PackagePath makes: 16 lowercase
+/// hex digits and ".nsp".
+constexpr bool isTitleDonorName(const char* name) {
+    size_t length = 0;
+    while (name[length]) length++;
+    if (length != 20) return false;
+    for (size_t index = 0; index < 16; index++) {
+        const char value = name[index];
+        if (!((value >= '0' && value <= '9') || (value >= 'a' && value <= 'f'))) return false;
+    }
+    return name[16] == '.' && name[17] == 'n' && name[18] == 's' && name[19] == 'p';
+}
+
 /// Whether `left` comes before `right` in a donor: rtld, main, subsdk<n> by
 /// the value of n, sdk, any other file by name, then main.npdm. Equal values
 /// of n, and other files, are ordered by name, byte by byte.

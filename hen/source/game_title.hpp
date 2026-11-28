@@ -40,6 +40,10 @@ constexpr bool isGameCodeMount(u64 program_id, u8 content_attributes) {
            (content_attributes == Switch1CodeAttributes && isSwitch1Application(program_id));
 }
 
+/// HEN's hbloader. Every donor embeds it as rtld, and its hash stamps the
+/// donor directory, so an update clears donors built with an older one.
+constexpr char HbloaderFile[] = "/kaihen/bin/game/main";
+
 /// The donor package used by every Switch 1 title whose own package does not
 /// open. Loader reads the launched title's main.npdm at the first code mount,
 /// before the donor is exchanged in (measured on hardware), so that title's policy governs
@@ -50,6 +54,9 @@ constexpr char Switch1DefaultPackagePath[] = "@Sdcard:/kaihen/bin/s1/default.nsp
 /// that HEN builds it in (donor_build.hpp) before giving it this name.
 constexpr char Switch1DefaultDonorFile[] = "/kaihen/bin/s1/default.nsp";
 constexpr char Switch1DefaultDonorPart[] = "/kaihen/bin/s1/default.nsp.part";
+/// Records the hbloader hash the donors in the directory were built with.
+/// HEN clears every donor when it does not match.
+constexpr char Switch1DonorStampFile[] = "/kaihen/bin/s1/default.stamp";
 
 /// A Switch 1 title's donor package on SD:
 /// "@Sdcard:/kaihen/bin/s1/<program ID, 16 lowercase hex digits>.nsp".
