@@ -19,6 +19,10 @@ permissions:
 jobs:
   release:
     name: Build and publish kaiHEN.zip
+    # The fork publishes its own patched release; a tag push here must not
+    # create a second release or overwrite the fork's notes. Manual runs still
+    # build the upstream binaries for testing.
+    if: github.event_name == 'workflow_dispatch' || github.repository == 'ouncebrew/kaihen'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
