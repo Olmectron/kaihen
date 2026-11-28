@@ -88,3 +88,10 @@ later game; a game that exits during the copy, or a copy that fails, leaves
 no `default.nsp` and uses up that HEN session's one build. HEN does not
 build the per-title packages. A Switch 1 title does not need a saved native
 policy, so it can be the first R launch after a fresh install.
+
+Every donor embeds the hbloader as `rtld`. HEN records the hbloader's CRC32
+in `/kaihen/bin/s1/default.stamp` when it starts. When `game/main` changes,
+the stamp no longer matches, so HEN deletes `default.nsp`,
+`default.nsp.part` and every per-title package before a Switch 1 launch can
+open one. The next R launch starts stock and builds a donor with the current
+hbloader.

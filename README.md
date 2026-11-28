@@ -32,7 +32,9 @@ A Switch 1 game started with R held launches into hbmenu when a donor
 package is on the SD card: its own at `/kaihen/bin/s1/<program ID>.nsp`, or
 the shared `/kaihen/bin/s1/default.nsp` built from another Switch 1 game (see
 `hen/README.md`). Without one it starts normally. A Switch 1 game does not
-need a native game to have been launched first.
+need a native game to have been launched first. HEN records the hbloader's
+hash in `/kaihen/bin/s1/default.stamp` and clears the donors when
+`game/main` changes, so an update rebuilds them with the current hbloader.
 
 ## Developing homebrew
 
