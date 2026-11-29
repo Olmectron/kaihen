@@ -9,6 +9,8 @@
 #     kaihen/bin/game/main       nx-hbloader
 #     kaihen/lib/                the shared libraries of dynamically linked
 #                                programs
+#     kaihen/system.json         those libraries, by devkit package, with
+#                                their versions and SHA-256
 #     switch/ounceshell/ounceshell.nro
 #                                OunceShell, the VitaShell port, in the folder
 #                                that holds its settings
@@ -18,9 +20,11 @@
 # The Dockerfile runs this with RELEASE=1 and sets the sources and commits:
 #   make -f release/Makefile RELEASE_ZIP=FILE \
 #       HBLOADER_URL=... HBLOADER_COMMIT=... HBMENU_URL=... HBMENU_COMMIT=... \
-#       OUNCESHELL_URL=... OUNCESHELL_COMMIT=...
+#       OUNCESHELL_URL=... OUNCESHELL_COMMIT=... VERSION=...
+# VERSION is the release's version, for kaihen/system.json.
 DEVKITPRO ?= /opt/devkitpro
 RELEASE_ZIP ?= build/kaiHEN.zip
+VERSION ?= dev
 DEPS := build/release
 HBLOADER := $(DEPS)/nx-hbloader
 HBMENU := $(DEPS)/nx-hbmenu
@@ -33,11 +37,17 @@ LICENSES := $(STAGE)/licenses
 # Vulkan driver, the GL library, and the libraries with the names that code
 # written for Linux loads with dlopen. They are the packages' NROs, as the
 # devkit's image has them.
+LIBOUNCE_SHARED := libounce.so.1 libstdc++.so.6
 OUNCEVK_SHARED := libouncevk.so.1 libouncevk-gl.so.1 libvulkan.so.1 \
 	libEGL.so.1 libGLESv2.so.2 libGL.so.1
-SHARED_LIBRARIES := $(DEVKITPRO)/libounce/lib/shared/nro/libounce.so.1 \
-	$(DEVKITPRO)/libounce/lib/shared/nro/libstdc++.so.6 \
+SHARED_LIBRARIES := $(addprefix $(DEVKITPRO)/libounce/lib/shared/nro/,$(LIBOUNCE_SHARED)) \
 	$(addprefix $(DEVKITPRO)/portlibs/switch2/lib/shared/nro/,$(OUNCEVK_SHARED))
+# The same libraries for system-manifest.sh: each devkit package and its files.
+comma := ,
+empty :=
+space := $(empty) $(empty)
+SYSTEM_COMPONENTS := libounce=$(subst $(space),$(comma),$(LIBOUNCE_SHARED)) \
+	ouncevk=$(subst $(space),$(comma),$(OUNCEVK_SHARED))
 # devkitPro's Switch portlibs that hbmenu and OunceShell link, that
 # ship a license file.
 PORTLIB_LICENSES := $(DEVKITPRO)/portlibs/switch/licenses
@@ -112,6 +122,7 @@ $(RELEASE_ZIP): kaihen $(HBLOADER)/build/clean/main \
 	cp hen/build/main $(STAGE)/sdcard/kaihen/bin/hen/main
 	cp $(HBLOADER)/build/clean/main $(STAGE)/sdcard/kaihen/bin/game/main
 	cp $(SHARED_LIBRARIES) $(STAGE)/sdcard/kaihen/lib/
+	sh release/system-manifest.sh "$(VERSION)" $(STAGE)/sdcard $(SYSTEM_COMPONENTS)
 	cp $(OUNCESHELL)/build/switch2/ounceshell.nro $(STAGE)/sdcard/switch/ounceshell/
 	$(copy_licenses)
 	mkdir -p $(dir $(abspath $@))

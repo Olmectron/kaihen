@@ -33,10 +33,15 @@ jobs:
           docker run --rm ounce-devkit dkp-pacman -Q libounce ouncevk libkaihen > devkit-packages.txt
           cat devkit-packages.txt
 
+      # A test build by hand is versioned with the date.
       - name: Build kaiHEN.zip
         run: |
+          version="$GITHUB_REF_NAME"
+          if [ "$GITHUB_EVENT_NAME" != push ]; then
+              version=$(date +%Y%m%d)
+          fi
           docker build --build-arg RELEASE=1 --build-arg DEVKIT_IMAGE=ounce-devkit \
-              --output type=local,dest=out .
+              --build-arg VERSION="$version" --output type=local,dest=out .
 
       # A test build by hand is versioned with the date.
       - name: Build libkaihen's package

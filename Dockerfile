@@ -11,6 +11,8 @@
 ARG DEVKIT_IMAGE=ounce-devkit:latest
 FROM ${DEVKIT_IMAGE} AS build
 ARG RELEASE=0
+# The release's version, for sdcard/kaihen/system.json.
+ARG VERSION=dev
 ARG HBLOADER_URL=https://github.com/ouncebrew/ounce-hbloader.git
 ARG HBLOADER_COMMIT=e34f4afae44fb308dd781a7bd619c3c0787a7a99
 ARG HBMENU_URL=https://github.com/ouncebrew/ounce-hbmenu.git
@@ -22,7 +24,7 @@ WORKDIR /src
 RUN make -j"$(nproc)" \
     && mkdir -p /out \
     && if [ "$RELEASE" = 1 ]; then \
-        make -j"$(nproc)" -f release/Makefile RELEASE_ZIP=/out/kaiHEN.zip; \
+        make -j"$(nproc)" -f release/Makefile RELEASE_ZIP=/out/kaiHEN.zip VERSION="$VERSION"; \
     else \
         mkdir -p /out/ro /out/hen /out/libkaihen \
         && cp ro/build/main /out/ro/main \

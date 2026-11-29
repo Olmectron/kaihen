@@ -10,7 +10,7 @@
 #include <switch/types.h>
 
 /// The version of HEN's protocol, in HenStatus::protocol_version.
-#define HEN_PROTOCOL_VERSION 7
+#define HEN_PROTOCOL_VERSION 13
 
 #define HEN_PLUGIN_NAME_SIZE 64
 #define HEN_MAX_PLUGINS 16
@@ -94,7 +94,79 @@ typedef enum {
     /// it to Switch 2 programs as their fsp-ldr override. Every clone shares
     /// the root's object: a client must not send SetCurrentProcess on it.
     HenHomebrewCommand_GetLoaderRoot = 23,
+    /// Returns HenLayeredFsStatus for the built-in FS resident.
+    HenHomebrewCommand_GetLayeredFsStatus = 24,
+    /// Reports the application creation hook and the last resume. It has
+    /// the number of HenControlCommand_GetApplicationLaunchStatus, which HEN
+    /// answers on every kind of session.
+    HenHomebrewCommand_GetApplicationLaunchStatus = 25,
+    /// Returns a COPY of the current application's process handle when RO
+    /// has supplied that handle to HEN. Otherwise returns NotFound.
+    HenHomebrewCommand_GetCurrentGameProcessHandle = 26,
 } HenHomebrewCommand;
+
+typedef struct {
+    Result hook_result;       ///< Result of the most recent hook registration.
+    Result resume_result;     ///< Result of the most recent StartProcess call.
+    u64 process_id;           ///< Last application process observed.
+    u64 program_id;           ///< Its program ID, when the query succeeded.
+    u32 observed_count;      ///< Creation events received.
+    u32 resumed_count;       ///< Processes started by HEN.
+    u32 overlay_stage;       ///< Last pre-start LayeredFS operation entered.
+    Result overlay_result;   ///< Result after that operation returned.
+    u32 overlay_files;       ///< Files found in the last title's mod folder.
+    u32 overlay_published;   ///< Views successfully published before start.
+    /// The fsp-srv command that opened the last title's RomFS: 205
+    /// (OpenDataStorageWithProgramIndex), 200 (ByCurrentProcess), or 0.
+    u32 overlay_route;
+} HenApplicationLaunchStatus;
+
+typedef enum {
+    HenLayeredFsPhase_Waiting,
+    HenLayeredFsPhase_Preparing,
+    HenLayeredFsPhase_InstallingTail,
+    HenLayeredFsPhase_GrowingHeap,
+    HenLayeredFsPhase_StagingImage,
+    HenLayeredFsPhase_CleaningImage,
+    HenLayeredFsPhase_MappingCode,
+    HenLayeredFsPhase_TestingCode,
+    HenLayeredFsPhase_VerifyingCode,
+    HenLayeredFsPhase_Activating,
+    HenLayeredFsPhase_Ready,
+    HenLayeredFsPhase_Failed,
+    /// HEN could not restore FS's native code entries, or the memory
+    /// channel to FS is no longer trusted. Game arming stops for this boot.
+    HenLayeredFsPhase_Unsafe,
+    /// Mods are off for this boot; disabled_reason says why. Games start
+    /// stock, and the R-held launch of the homebrew menu still works.
+    HenLayeredFsPhase_Disabled,
+} HenLayeredFsPhase;
+
+/// Why LayeredFS is disabled (HenLayeredFsPhase_Disabled).
+typedef enum {
+    /// sdmc:/kaihen/layeredfs/disabled exists, or reading it failed.
+    HenLayeredFsDisabledReason_UserSwitch = 1,
+    /// Publishing a view into FS failed, and HEN stopped publishing views.
+    /// (A slow preparation does not disable LayeredFS: that launch starts
+    /// without its view, as GetApplicationLaunchStatus reports.)
+    HenLayeredFsDisabledReason_PublicationFailed = 3,
+} HenLayeredFsDisabledReason;
+
+typedef struct {
+    HenLayeredFsPhase phase;
+    Result result;
+    union {
+        u64 codefs_binding_table; ///< Valid when phase is Ready.
+        u64 failure_step;         ///< Valid when result is nonzero.
+        u64 disabled_reason;      ///< HenLayeredFsDisabledReason, when Disabled.
+    };
+} HenLayeredFsStatus;
+
+#ifdef __cplusplus
+static_assert(sizeof(HenLayeredFsStatus) == 16, "LayeredFS status layout");
+#else
+_Static_assert(sizeof(HenLayeredFsStatus) == 16, "LayeredFS status layout");
+#endif
 
 /// The reply of HenHomebrewCommand_GetStatus.
 typedef struct {

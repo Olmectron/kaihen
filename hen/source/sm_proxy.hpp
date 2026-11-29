@@ -44,6 +44,10 @@ class SmProxy {
     /// allocate the session or create its thread.
     Result openSession(Handle* out_client);
 
+    /// Opens one named service for HEN's own setup through the retained FS
+    /// master. The caller owns the returned session handle.
+    Result openService(const char* name, Handle* out_handle);
+
   private:
     static constexpr size_t ThreadStackSize = 0x4000;
     static constexpr int ThreadPriority = 0x2C;

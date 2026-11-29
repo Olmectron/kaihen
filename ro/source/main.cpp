@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <cstring>
 #include <switch.h>
+#include "ips_patches.hpp"
 #include "handle.hpp"
 #include "fs_memory.h"
 #include "session.h"
@@ -58,7 +59,13 @@ class RoServer {
         }
 
         for (u32 i = 0; i < MaxSessions; i++) {
-            if (sessions_[i].get() == INVALID_HANDLE) {
+            if (sessions_[i].get() != INVALID_HANDLE)
+                continue;
+            if (retry_fs_cleanup_[i]) {
+                cleanup_results_[i] = roFsMemoryClose(&fs_patch_sessions_[i]);
+                retry_fs_cleanup_[i] = R_FAILED(cleanup_results_[i]);
+            }
+            if (R_SUCCEEDED(cleanup_results_[i])) {
                 sessions_[i].reset(session);
                 fs_memory_[i] = ServicePorts[port].fs_memory;
                 clients_[i].port_index = port;
@@ -72,8 +79,13 @@ class RoServer {
     void closeSession(u32 slot) {
         // roSessionClose always releases the client, so the slot can serve
         // the next one; RoDiagnostics counts views it could not unmap.
-        if (!fs_memory_[slot]) {
+        if (fs_memory_[slot]) {
+            cleanup_results_[slot] = roFsMemoryClose(&fs_patch_sessions_[slot]);
+            retry_fs_cleanup_[slot] = R_FAILED(cleanup_results_[slot]);
+        } else {
             roSessionClose(&clients_[slot]);
+            cleanup_results_[slot] = 0;
+            retry_fs_cleanup_[slot] = false;
         }
         fs_memory_[slot] = false;
         sessions_[slot].reset();
@@ -131,7 +143,7 @@ class RoServer {
 
         Handle copied_client = INVALID_HANDLE;
         if (fs_memory_[client]) {
-            roFsMemoryDispatch(message);
+            roFsMemoryDispatch(message, &fs_patch_sessions_[client]);
         } else {
             copied_client = roDispatch(clients_, MaxSessions, client, message);
         }
@@ -148,6 +160,9 @@ class RoServer {
     ounce::HandleOwner sessions_[MaxSessions];
     RoSession clients_[MaxSessions] = {};
     bool fs_memory_[MaxSessions] = {};
+    RoFsPatchSession fs_patch_sessions_[MaxSessions] = {};
+    Result cleanup_results_[MaxSessions] = {};
+    bool retry_fs_cleanup_[MaxSessions] = {};
 };
 
 RoServer g_server;
@@ -163,6 +178,7 @@ void __appInit(void) {
 }
 
 void __appExit(void) {
+    roClosePatchFilesystem();
 }
 }
 

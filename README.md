@@ -19,6 +19,8 @@ homebrew might write to your Switch 2 and brick it forever, so be warned.
 - `hen/`: HEN service. It starts the homebrew loader when a
   native game is opened with R held, gives each program its own session on
   an SM proxy, and serves the homebrew interface. See `hen/README.md`.
+- `layeredfs/`: game mods from the SD card. HEN installs it into the FS
+  process when it starts. See `layeredfs/README.md`.
 - `libkaihen/`: kaiHEN's homebrew API, with added JIT support.
 - `common/`: code and protocol definitions.
 
@@ -35,6 +37,11 @@ the shared `/kaihen/bin/s1/default.nsp` built from another Switch 1 game (see
 need a native game to have been launched first. HEN records the hbloader's
 hash in `/kaihen/bin/s1/default.stamp` and clears the donors when
 `game/main` changes, so an update rebuilds them with the current hbloader.
+
+## Mods
+
+kaiHEN loads game mods from the SD card, in a layout like Atmosphère's
+LayeredFS. See [`layeredfs/README.md`](layeredfs/README.md).
 
 ## Developing homebrew
 

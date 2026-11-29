@@ -97,6 +97,12 @@ Result SmProxy::openSession(Handle* out_client) {
     return 0;
 }
 
+Result SmProxy::openService(const char* name, Handle* out_handle) {
+    if (!name || !out_handle || master_ == INVALID_HANDLE)
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    return lookUpService(smEncodeName(name), out_handle);
+}
+
 void SmProxy::sessionMain(void* argument) {
     Session* session = static_cast<Session*>(argument);
     session->proxy->serve(*session);

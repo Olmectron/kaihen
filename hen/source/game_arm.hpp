@@ -32,10 +32,28 @@ class GameArm {
     /// them would rebind it; libounce does not send it on the override.
     Handle loaderRoot() const { return loader_root_; }
     Result start(Handle filesystem_root, Handle bootstrap_process);
+    /// The FS-owned table is published only after the built-in resident and
+    /// its CodeFS hooks are installed. Zero means LayeredFS is not active.
+    Result setLayeredFsBindingTable(u64 address);
+    bool canInstallLayeredFs() const;
+    Handle filesystemProcessHandle() const;
+    u64 filesystemDomainTable() const;
+    const ounce::RetainedMemoryConfig& memoryChannel() const;
     void step();
     HenGameStatus status() const;
 
   private:
+    /// What a request on the parked Loader session is.
+    enum class GameRequest : u32 {
+        /// Not a game's code mount: another command, or a system program's.
+        Other = 0,
+        /// A game's code mount, which R replaces with nx-hbloader.
+        Game = 1,
+        /// A game's code mount whose content attributes HEN does not
+        /// handle. HEN releases Loader so that the game starts natively.
+        UnsupportedGame = 2,
+    };
+
     enum class InputChoice {
         Unknown,
         Released,
@@ -66,10 +84,11 @@ class GameArm {
     void endDonorBuild();
     Result pollProcessExit();
     Result pollSwitch1Refusal();
-    void endLaunch();
+    Result endLaunch();
+    Result publishCodeFsDonor(u64 object);
     Result restoreGate(Result result, State on_success = State::WaitProcess);
     void resumeAfterRestore(State target);
-    Result inspectGameRequest(const u8 request[ounce::LoaderRequestSize], bool& game_mount,
+    Result inspectGameRequest(const u8 request[ounce::LoaderRequestSize], GameRequest& kind,
                               u64& title, u8& storage) const;
     Result initializeInput();
     InputChoice sampleR();
@@ -85,6 +104,8 @@ class GameArm {
     Handle filesystem_notifier_ = INVALID_HANDLE;
     Handle filesystem_root_ = INVALID_HANDLE;
     Handle loader_root_ = INVALID_HANDLE;
+    u64 layeredfs_binding_table_ = 0;
+    u64 published_donor_object_ = 0;
     ounce::DomainMountConfig current_mount_ = {};
     std::optional<GameMemory> memory_;
     std::optional<GamePackage> package_;

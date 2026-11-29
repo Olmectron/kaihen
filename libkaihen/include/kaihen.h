@@ -113,6 +113,16 @@ NX_INLINE Result henGetStatus(Service* s, HenStatus* out) {
     return serviceDispatchOut(s, HenHomebrewCommand_GetStatus, *out);
 }
 
+/// Reports built-in LayeredFS installation, including a recoverable failure.
+NX_INLINE Result henGetLayeredFsStatus(Service* s, HenLayeredFsStatus* out) {
+    return serviceDispatchOut(s, HenHomebrewCommand_GetLayeredFsStatus, *out);
+}
+
+NX_INLINE Result henGetApplicationLaunchStatus(Service* s,
+                                                HenApplicationLaunchStatus* out) {
+    return serviceDispatchOut(s, HenHomebrewCommand_GetApplicationLaunchStatus, *out);
+}
+
 /// Gets a new clone of HEN's FS proxy root session. The caller owns the
 /// handle.
 NX_INLINE Result henGetFilesystemRoot(Service* s, Handle* out) {
@@ -133,6 +143,16 @@ NX_INLINE Result henGetSettingsSession(Service* s, Handle* out) {
 /// Gets a COPY of the calling program's process handle. The caller owns it.
 NX_INLINE Result henGetProcessHandle(Service* s, Handle* out) {
     return serviceDispatch(s, HenHomebrewCommand_GetProcessHandle,
+        .out_handle_attrs = { SfOutHandleAttr_HipcCopy },
+        .out_handles = out,
+    );
+}
+
+/// Gets a COPY of the currently running game's process handle. The caller
+/// owns it. Returns NotFound if RO has not supplied that process's handle to
+/// HEN, including games that have not opened a kaiHEN homebrew session.
+NX_INLINE Result henGetCurrentGameProcessHandle(Service* s, Handle* out) {
+    return serviceDispatch(s, HenHomebrewCommand_GetCurrentGameProcessHandle,
         .out_handle_attrs = { SfOutHandleAttr_HipcCopy },
         .out_handles = out,
     );

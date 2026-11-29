@@ -16,6 +16,11 @@ $cxx $flags -I"$nx/include" -I../libkaihen/include source/wire.cpp source/sessio
 $cxx $flags -I"$nx/include" -I../libkaihen/include source/mapping.cpp source/image.cpp tests/mapping_test.cpp -o build/tests/mapping
 build/tests/mapping
 build/tests/session
+$cxx $flags -I"$nx/include" -I../libkaihen/include source/wire.cpp tests/code_patch_test.cpp -o build/tests/code_patch
+build/tests/code_patch
+$cxx -std=gnu++20 -Wall -Wextra -Werror ../common/ips_patch.cpp \
+    ../common/ips_patch_test.cpp -o build/tests/ips_patch
+build/tests/ips_patch
 $cxx $flags -I"$nx/include" -I../libkaihen/include source/mapping.cpp source/image.cpp tests/mapping_test.cpp -o build/tests/mapping
 build/tests/mapping
-echo 'RO wire, image, session and mapping tests: PASS'
+echo 'RO wire, image, session, mapping, code patch and IPS tests: PASS'

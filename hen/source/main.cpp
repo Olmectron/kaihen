@@ -4,7 +4,10 @@
 
 extern "C" {
 u32 __nx_applet_type = AppletType_None;
-size_t __nx_heap_size = 0x200000;
+/// LayeredFS prepares each title's view here: its file catalog, overlay
+/// ranges and view bytes are held together until the view is staged in FS,
+/// so a title with many loose files needs several megabytes.
+size_t __nx_heap_size = 0x800000;
 
 void __appInit(void) {
 }

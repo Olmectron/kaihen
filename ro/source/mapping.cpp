@@ -10,6 +10,7 @@
 // within each alignment, tries 2 MiB, 64 KiB and then 4 KiB alignment, and
 // gives up after 64 mapping attempts.
 #include "image.h"
+#include "ips_patches.hpp"
 #include "session.h"
 
 #include <cstring>
@@ -452,6 +453,12 @@ Result inspectMappedImage(Handle process, u64 destination, const RoImageRequest&
     if (isLoadedElsewhere(out_layout->module_id, record, existing, existing_count))
         return RoResult_AlreadyLoaded;
     std::memcpy(record->module_id, out_layout->module_id, sizeof(record->module_id));
+
+    // The process is still suspended and RO's temporary alias is writable.
+    // Patch the validated image before cache publication and RX permissions.
+    rc = roApplyNroPatches(out_layout->module_id,
+                           static_cast<u8*>(view), request.size);
+    if (R_FAILED(rc)) return rc;
 
     armDCacheClean(view, request.size);
     armICacheInvalidate(view, request.size);

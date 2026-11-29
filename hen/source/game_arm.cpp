@@ -4,6 +4,9 @@
 #include "game_arm.hpp"
 #include "game_title.hpp"
 #include "log.hpp"
+#include "layeredfs_heap_channel.hpp"
+#include "../../layeredfs/codefs_bindings.hpp"
+#include "../../layeredfs/program_id.hpp"
 #include "../../common/package.hpp"
 #include "../../common/result.hpp"
 #include "../../libkaihen/source/cmif_server.hpp"
@@ -17,6 +20,9 @@ constexpr Result UnexpectedState = MAKERESULT(Module_Libnx, LibnxError_BadInput)
 constexpr Result ProcessNotFound = MAKERESULT(15, 1);
 /// FS's result for a path that does not exist.
 constexpr Result PathNotFound = MAKERESULT(2, 1);
+/// The content attributes of the game's code file system, in Loader's
+/// OpenCodeFileSystem request and in readSignedPolicy.
+constexpr u32 GameAttributes = 1;
 constexpr u32 NativeNpadRevision = 5;
 constexpr char GamePackagePath[] = "@Sdcard:/kaihen/bin/game/exefs.nsp";
 constexpr const char* GameMainPath = ounce::game::HbloaderFile;
@@ -34,6 +40,11 @@ constexpr u64 Switch1ProcessTimeoutNs = 5000000000;
 /// How often an armed Switch 1 launch without a process looks for its code
 /// mount in Loader's domain.
 constexpr u64 Switch1RefusalPollNs = 100000000;
+
+/// Switch 2 games and Switch 2 Editions (04 IDs) and Switch 1 games (01).
+bool isApplicationProgram(u64 program_id) {
+    return LayeredFs::isApplicationProgramId(program_id);
+}
 
 /// The value of a fault trace: the trace point that preceded the fault in the
 /// high half, and that point's value (or the gate step that failed) in the low.
@@ -175,6 +186,57 @@ Result GameArm::start(Handle filesystem_root, Handle bootstrap_process) {
     state_ = State::OpenPackage;
     status_.phase = HenGamePhase_OpeningPackage;
     return 0;
+}
+
+Result GameArm::setLayeredFsBindingTable(u64 address) {
+    R_UNLESS(started_ && memory_ && state_ == State::WaitForInput,
+             UnexpectedState);
+    R_UNLESS(!layeredfs_binding_table_ && address && !(address & 7),
+             UnexpectedState);
+    layeredfs_binding_table_ = address;
+    return 0;
+}
+
+bool GameArm::canInstallLayeredFs() const {
+    return started_ && memory_ && state_ == State::WaitForInput;
+}
+
+Handle GameArm::filesystemProcessHandle() const {
+    return filesystem_process_;
+}
+
+u64 GameArm::filesystemDomainTable() const {
+    return mount_config_.table;
+}
+
+const ounce::RetainedMemoryConfig& GameArm::memoryChannel() const {
+    return memory_config_;
+}
+
+Result GameArm::publishCodeFsDonor(u64 object) {
+    if (!layeredfs_binding_table_) return 0;
+    const u64 address = layeredfs_binding_table_ +
+        offsetof(LayeredFs::CodeFsBindingTable, excluded_donor_object);
+    LayeredFsHeapChannel channel(memory_config_.storage,
+                                 memory_config_.pointer_offset,
+                                 memory_config_.data_offset);
+    R_TRY(channel.begin());
+
+    u64 observed = 0;
+    Result rc = channel.read(address, &observed, sizeof(observed));
+    if (R_SUCCEEDED(rc) && observed != published_donor_object_)
+        rc = UnexpectedState;
+    if (R_SUCCEEDED(rc))
+        rc = channel.write(address, &object, sizeof(object));
+    if (R_SUCCEEDED(rc)) {
+        rc = channel.read(address, &observed, sizeof(observed));
+        if (R_SUCCEEDED(rc) && observed != object)
+            rc = UnexpectedState;
+    }
+    const Result restore = channel.restore();
+    if (R_FAILED(restore)) return restore;
+    if (R_SUCCEEDED(rc)) published_donor_object_ = object;
+    return rc;
 }
 
 HenGameStatus GameArm::status() const {
@@ -336,8 +398,8 @@ Result GameArm::parkGate() {
 }
 
 Result GameArm::inspectGameRequest(const u8 request[ounce::LoaderRequestSize],
-                                   bool& game_mount, u64& title, u8& storage) const {
-    game_mount = false;
+                                   GameRequest& kind, u64& title, u8& storage) const {
+    kind = GameRequest::Other;
     title = 0;
     storage = 0;
     ounce::CodeMountRequest decoded;
@@ -348,13 +410,16 @@ Result GameArm::inspectGameRequest(const u8 request[ounce::LoaderRequestSize],
     // Any application from any storage: the R selection decides which launch
     // is armed, not the title.
     const ounce::CodeMountArguments& arguments = decoded.arguments;
-    if (!decoded.open_code ||
-        !ounce::game::isGameCodeMount(arguments.program_id, arguments.content_attributes)) {
+    if (!decoded.open_code || !isApplicationProgram(arguments.program_id)) {
         return 0;
     }
     title = arguments.program_id;
     storage = arguments.storage_id;
-    game_mount = true;
+    // Switch 1 games go through the donor path. Other content attributes
+    // that HEN cannot replace are released to stock Loader.
+    kind = (arguments.content_attributes == GameAttributes ||
+            ounce::game::isSwitch1Application(arguments.program_id))
+        ? GameRequest::Game : GameRequest::UnsupportedGame;
     return 0;
 }
 
@@ -478,15 +543,23 @@ Result GameArm::receiveGameMount() {
     if (status_.mounts == 1 && !containsEntry(after, after_count, first_.address)) {
         first_closed_ = true;
     }
-    bool matching = false;
+    GameRequest kind = GameRequest::Other;
     u64 title = 0;
     u8 storage = 0;
-    rc = inspectGameRequest(request_, matching, title, storage);
-    trace_.write(GameTracePoint_RequestInspected, rc, matching ? 1 : 0);
+    rc = inspectGameRequest(request_, kind, title, storage);
+    trace_.write(GameTracePoint_RequestInspected, rc, static_cast<u32>(kind));
     if (R_FAILED(rc)) {
         return restoreGate(rc);
     }
-    if (!matching) {
+    if (kind == GameRequest::UnsupportedGame && status_.mounts == 0) {
+        // While the gate is parked, each of Loader's FS requests waits for
+        // this loop. Release it, so that a game R cannot replace starts as
+        // it would without R instead of loading at that pace.
+        active_title_ = title;
+        active_storage_ = storage;
+        return restoreGate(0, State::WaitProcess);
+    }
+    if (kind != GameRequest::Game) {
         return 0;
     }
     if (status_.mounts == 0) {
@@ -567,6 +640,11 @@ Result GameArm::receiveGameMount() {
     if (R_FAILED(rc)) {
         // No CodeFS exchange was attempted. Once Loader's original wait is
         // restored, the pending title can continue on its stock CodeFS.
+        return restoreGate(rc, State::WaitProcess);
+    }
+    rc = publishCodeFsDonor(current_mount_.donor_object);
+    if (R_FAILED(rc)) {
+        // No exchange has occurred. Leave the native CodeFS path intact.
         return restoreGate(rc, State::WaitProcess);
     }
     rc = mount_->exchange(code_);
@@ -742,7 +820,7 @@ Result GameArm::pollProcessExit() {
         R_TRY(final_mount.snapshot(entries, count));
         if (containsEntry(entries, count, code_.address)) return 0;
     }
-    endLaunch();
+    R_TRY(endLaunch());
     return 0;
 }
 
@@ -767,18 +845,22 @@ Result GameArm::pollSwitch1Refusal() {
     }
     if (!code_closed_tick_) code_closed_tick_ = now;
     if (armTicksToNs(now - code_closed_tick_) < Switch1ProcessTimeoutNs) return 0;
-    endLaunch();
+    R_TRY(endLaunch());
     return 0;
 }
 
-void GameArm::endLaunch() {
-    if (package_) package_->close();
+Result GameArm::endLaunch() {
+    if (package_) {
+        package_->close();
+        R_TRY(publishCodeFsDonor(0));
+    }
     package_.reset();
     mount_.reset();
     gate_.reset();
     allow_bridge_process_ = false;
     status_.serial++;
     state_ = State::OpenPackage;
+    return 0;
 }
 
 Result GameArm::restoreGate(Result result, State on_success) {

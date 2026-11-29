@@ -12,6 +12,10 @@ extern "C" {
 #include <assert.h>
 #include <cstring>
 
+Result roApplyNroPatches(const u8[32], u8*, size_t) {
+    return 0;
+}
+
 namespace {
 
 alignas(4096) u8 g_local_image[0x3000];

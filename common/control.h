@@ -14,12 +14,14 @@ enum HenControlCommand {
     HenControlCommand_AdoptGameHandles1 = 6,
     HenControlCommand_StartGameArm = 7,
     HenControlCommand_GetGameStatus = 8,
+    HenControlCommand_GetLayeredFsStatus = 9,
     HenControlCommand_AdoptLoaderRoot = 10,
     HenControlCommand_AdoptServiceManager = 11,
     HenControlCommand_AdoptPlugin = 12,
     HenControlCommand_ReleaseControlPort = 13,
     HenControlCommand_CreateServiceManagerSession = 14,
     HenControlCommand_CloneFilesystemRoot = 15,
+    HenControlCommand_GetApplicationLaunchStatus = 25,
 };
 
 
@@ -134,5 +136,15 @@ NX_INLINE Result henStartGameArm(Service* s, Handle bootstrap_process) {
 
 NX_INLINE Result henGetGameStatus(Service* s, HenGameStatus* out) {
     return serviceDispatchOut(s, HenControlCommand_GetGameStatus, *out);
+}
+
+NX_INLINE Result henGetLayeredFsControlStatus(Service* s,
+                                               HenLayeredFsStatus* out) {
+    return serviceDispatchOut(s, HenControlCommand_GetLayeredFsStatus, *out);
+}
+
+NX_INLINE Result henGetApplicationLaunchControlStatus(Service* s,
+                                                       HenApplicationLaunchStatus* out) {
+    return serviceDispatchOut(s, HenControlCommand_GetApplicationLaunchStatus, *out);
 }
 
