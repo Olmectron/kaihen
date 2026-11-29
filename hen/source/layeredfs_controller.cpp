@@ -215,6 +215,9 @@ Result LayeredFsController::prepareApplicationOverlay(u64 program_id) {
     last_folder_id_ = LayeredFs::contentsFolderId(program_id);
     last_loose_files_ = file_count;
     last_has_image_ = has_image;
+    last_whole_ = has_image && installation_->hasRomfsWhole(program_id);
+    last_has_layer_ =
+        last_whole_ && installation_->hasRomfsLayer(program_id);
     writeStatusFile();
     // A title with only a romfs.bin has no loose files but still gets a view.
     if (!file_count && !has_image) return 0;
@@ -401,9 +404,12 @@ void LayeredFsController::writeStatusFile() const {
         } else {
             length = std::snprintf(text, sizeof(text),
                 "LayeredFS: on\nLast game: mods read from "
-                "sdmc:/kaihen/contents/%016lx/ (%u loose RomFS files%s)\n",
+                "sdmc:/kaihen/contents/%016lx/ (%u loose RomFS files%s%s)\n",
                 last_folder_id_, static_cast<unsigned>(last_loose_files_),
-                last_has_image_ ? ", romfs.bin" : "");
+                !last_has_image_ ? "" :
+                    last_whole_ ? ", romfs.bin as the whole RomFS" :
+                    ", romfs.bin",
+                last_has_layer_ ? ", romfs.layer.bin over it" : "");
         }
         break;
     case HenLayeredFsPhase_Unsafe:
