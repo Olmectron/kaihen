@@ -92,6 +92,8 @@ class LayeredFsInstallation {
         u64 program_id, LayeredFsLooseCatalog* catalog);
     /// True when the title has a RomFS image (romfs.bin) on SD.
     bool hasRomfsImage(u64 program_id);
+    /// (local test change) Whether romfs.whole sits beside the title's romfs.bin: then the image is the whole RomFS.
+    bool hasRomfsWhole(u64 program_id);
     /// Opens the title's RomFS image for reading. FS's path-not-found result
     /// when it has none.
     Result openRomfsImage(u64 program_id, FsFile* file, s64* size);

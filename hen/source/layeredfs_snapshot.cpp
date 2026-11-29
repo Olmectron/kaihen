@@ -360,6 +360,41 @@ Result buildLayeredFsSnapshot(LayeredFsInstallation& installation,
     if (R_SUCCEEDED(result) &&
         !formatLayeredFsRomfsRoot(program_id, sources.romfs_root))
         result = InvalidInput;
+
+    // (local test change) A title with romfs.whole beside its romfs.bin gets
+    // the image as its whole RomFS: one range over the image, from its start,
+    // with no listing and no composition. The game's own RomFS is not read.
+    // The view's size is then the image's whatever the file count, where a
+    // composition keeps a range per file (a game of 186,000 files did not fit).
+    if (R_SUCCEEDED(result) && installation.hasRomfsImage(program_id) &&
+        installation.hasRomfsWhole(program_id)) {
+        FsFile file = {};
+        s64 size = 0;
+        result = installation.openRomfsImage(program_id, &file, &size);
+        if (R_SUCCEEDED(result)) fsFileClose(&file);
+        if (R_SUCCEEDED(result) &&
+            (size <= 0 ||
+             !formatLayeredFsRomfsImagePath(program_id, sources.image_path)))
+            result = InvalidInput;
+        if (R_SUCCEEDED(result)) {
+            LayeredFs::OverlayRangeSpec range = {};
+            range.offset = 0;
+            range.size = static_cast<size_t>(size);
+            range.directory = sources.image_path;
+            range.file_offset = 0;
+            result = packView(installation, prepared, static_cast<u64>(size),
+                              &range, 1, fs_data_address, *snapshot);
+        }
+        if (R_FAILED(result)) {
+            installation.discardSnapshot(snapshot);
+            return result;
+        }
+        snapshot->input_count = 1;
+        snapshot->mount.program_id = snapshot->program_id;
+        *output = snapshot;
+        return 0;
+    }
+
     if (R_SUCCEEDED(result))
         result = listRomfsImage(installation, program_id, image,
                                 sources.image_path);
