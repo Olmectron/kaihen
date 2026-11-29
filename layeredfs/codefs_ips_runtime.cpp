@@ -177,6 +177,98 @@ uint32_t sizePatched(void* view, int64_t* size) {
 } // namespace
 } // namespace LayeredFs
 
+// ---- (nx2 fork) main.npdm's system resource size ----------------------------
+// A game run in place of another title runs with that title's main.npdm, and
+// so with its system resource size (the memory the kernel keeps for the
+// process's objects, the META header's word at 0x14). The exefs folder can
+// name another (codefs_mount.cpp, "main.npdm.srs.<hex>"): main.npdm is then
+// served as the title's own, byte for byte, but that word. The signed ACID and
+// the ACI that Loader checks are not touched.
+namespace LayeredFs {
+namespace {
+
+constexpr uint64_t PolicySrsOffset = 0x14;
+
+struct PolicyFileState {
+    void* file;
+    FsBlockMethods blocks;
+    uint32_t srs;
+};
+
+uint32_t readPolicy(void* view, uint64_t* count, int64_t offset,
+                    const CodeFsFileBuffer* buffer, int64_t size,
+                    uint32_t option) {
+    auto* state = static_cast<PolicyFileState*>(view);
+    if (!count || !buffer || !buffer->data || offset < 0 || size < 0 ||
+        static_cast<uint64_t>(size) > buffer->capacity || option)
+        return InvalidFileResult;
+    int64_t total = 0;
+    if (nativeCodeFsFileMethods().get_size(state->file, &total) || total < 0)
+        return InvalidFileResult;
+    const uint64_t start = static_cast<uint64_t>(offset);
+    const uint64_t length = start >= static_cast<uint64_t>(total) ? 0
+        : static_cast<uint64_t>(total) - start < static_cast<uint64_t>(size)
+            ? static_cast<uint64_t>(total) - start : static_cast<uint64_t>(size);
+    auto* bytes = static_cast<uint8_t*>(buffer->data);
+    if (length && !readNativeFile(state->file, start, bytes, length))
+        return InvalidFileResult;
+    for (uint64_t index = 0; index < 4; index++) {
+        const uint64_t at = PolicySrsOffset + index;
+        if (at >= start && at < start + length)
+            bytes[at - start] = static_cast<uint8_t>(state->srs >> (8 * index));
+    }
+    *count = length;
+    return 0;
+}
+
+uint32_t sizePolicy(void* view, int64_t* size) {
+    return nativeCodeFsFileMethods().get_size(
+        static_cast<PolicyFileState*>(view)->file, size);
+}
+
+void freePolicyState(PolicyFileState* state) {
+    const FsBlockMethods blocks = state->blocks;
+    blocks.release(blocks.manager, state, StateAllocationSize);
+}
+
+/// Called once the last reader has left: the binding's reference on the
+/// native file is dropped with the state.
+void destroyPolicy(void* view) {
+    auto* state = static_cast<PolicyFileState*>(view);
+    void* file = state->file;
+    freePolicyState(state);
+    nativeCodeFsFileMethods().release(file);
+}
+
+} // namespace
+} // namespace LayeredFs
+
+extern "C" void layeredfsTryPatchCodeFsPolicy(
+    void* file, const LayeredFs::CodeFsMountWorkspace* workspace) {
+    using namespace LayeredFs;
+    if (!file || !workspace || !workspace->policy_srs_set ||
+        !layeredfsFsBlockManager || !layeredfsCodeFsBindings) return;
+    uint8_t header[4] = {};
+    if (!readNativeFile(file, 0, header, sizeof(header)) ||
+        header[0] != 'M' || header[1] != 'E' || header[2] != 'T' ||
+        header[3] != 'A') return;
+    const FsBlockMethods blocks = fsBlockMethods();
+    void* memory = nullptr;
+    if (blocks.allocate(blocks.manager, &memory, StateAllocationSize) ||
+        !memory) return;
+    auto* state = static_cast<PolicyFileState*>(memory);
+    state->file = file;
+    state->blocks = blocks;
+    state->srs = workspace->policy_srs;
+    CodeFsVirtualFileOps ops = {};
+    ops.read = readPolicy;
+    ops.get_size = sizePolicy;
+    ops.destroy = destroyPolicy;
+    // (bound: the binding holds a reference on the file, dropped by
+    // destroyPolicy; not bound: nothing was retained)
+    if (!bindVirtualFile(file, state, ops)) freePolicyState(state);
+}
+
 extern "C" void layeredfsTryPatchCodeFsFile(
     void* file, const LayeredFs::CodeFsMountWorkspace* workspace) {
     using namespace LayeredFs;
