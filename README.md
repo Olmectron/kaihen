@@ -54,22 +54,25 @@ nothing is installed to the system.
 
 Build HEN against the same libounce as the kaiHEN release it replaces:
 release `20261128.1` lists libounce `20261127-1` in
-`sdmc:/kaihen/system.json`. HEN links libounce statically, and a HEN built
-against an older libounce (`20261123`) started and ran games, but R no
-longer opened hbmenu. With the matching libounce, the stock sources build
+`sdmc:/kaihen/system.json`. HEN links libounce statically. A HEN built
+against an older libounce (`20261123`) started and ran games, but R did not
+open hbmenu in three tries (not retried with the launch order above). With the matching libounce, the stock sources build
 to the release's HEN byte for byte except for the build ID.
 
 ```sh
 make -C hen LIBOUNCE=/path/to/libounce-20261127
 ```
 
-HEN's segments must also stay where the release has them: text from 0,
-read-only data from `0x39000`, data from `0x4b000`. A build of this fork
-whose text grew past `0x39000` moved the other segments a page up; it
-started and ran games, but R no longer opened hbmenu, as with the wrong
-libounce. So the objects this fork changes are built with `-Os`
-(`FORK_SIZE_FLAGS` in `hen/Makefile`), and the build stops when the
-segments move (`make -C hen check-layout`; `FORK_LAYOUT=any` skips it).
+This fork also keeps HEN's segments where the release has them: text from
+0, read-only data from `0x39000`, data from `0x4b000`. A build whose text
+grew past `0x39000` moved the other segments a page up, and R seemed not to
+open hbmenu with it; later R did open hbmenu with that same build, so the
+cause is not confirmed (after kaiHEN starts, only a game's second launch
+with R opens hbmenu, which may explain both failures). Keeping the
+release's layout costs nothing, so the objects this fork changes are built
+with `-Os` (`FORK_SIZE_FLAGS` in `hen/Makefile`; same code, built for size),
+and the build stops when the segments move (`make -C hen check-layout`;
+`FORK_LAYOUT=any` skips it).
 
 ## Warning
 
