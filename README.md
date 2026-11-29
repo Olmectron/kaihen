@@ -63,6 +63,14 @@ to the release's HEN byte for byte except for the build ID.
 make -C hen LIBOUNCE=/path/to/libounce-20261127
 ```
 
+HEN's segments must also stay where the release has them: text from 0,
+read-only data from `0x39000`, data from `0x4b000`. A build of this fork
+whose text grew past `0x39000` moved the other segments a page up; it
+started and ran games, but R no longer opened hbmenu, as with the wrong
+libounce. So the objects this fork changes are built with `-Os`
+(`FORK_SIZE_FLAGS` in `hen/Makefile`), and the build stops when the
+segments move (`make -C hen check-layout`; `FORK_LAYOUT=any` skips it).
+
 ## Warning
 
 It's still a work in progress, and might have bugs.

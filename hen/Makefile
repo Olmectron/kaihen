@@ -44,6 +44,17 @@ $(OUT):
 $(OUT)/switch.specs: $(LIBOUNCE)/switch.specs | $(OUT)
 	sed 's|%:getenv(DEVKITPRO /libnx/switch.ld)|$(abspath $(LIBOUNCE))/switch.ld|' $< > $@
 
+# (nx2 fork) The objects this fork changes are built for size, so that HEN's
+# text stays below 0x39000 and its segments where the release has them (read-
+# only data at 0x39000, data at 0x4b000): a build whose segments moved a page
+# started and ran games, but R no longer opened hbmenu. FORK_SIZE_FLAGS=-O2
+# builds them as stock kaiHEN does; check-layout below reports the segments.
+FORK_SIZE_FLAGS ?= -Os
+FORK_OBJECTS := $(OUT)/layeredfs_snapshot.o $(OUT)/romfs_whole.o \
+                $(OUT)/layeredfs_views.o $(OUT)/layeredfs_controller.o \
+                $(OUT)/layeredfs_service_catalog.o
+$(FORK_OBJECTS): CXXFLAGS += $(FORK_SIZE_FLAGS)
+
 $(OUT)/%.o: source/%.cpp | $(OUT)
 	$(PREFIX)g++ $(CXXFLAGS) -c $< -o $@
 
@@ -76,7 +87,21 @@ $(OUT)/hen.elf: $(OBJECTS) $(OUT)/switch.specs $(LIBOUNCE)/lib/libounce_core.a
 	$(PREFIX)g++ $(LDFLAGS) $(OBJECTS) -L$(LIBOUNCE)/lib -lounce_core -o $@
 
 $(OUT)/main: $(OUT)/hen.elf
+	$(MAKE) --no-print-directory check-layout
 	$(DEVKITPRO)/tools/bin/elf2nso $< $@
+
+# (nx2 fork) HEN's segments where release 20261128.1 has them: text from 0,
+# read-only data from 0x39000, data from 0x4b000 (see FORK_SIZE_FLAGS above).
+# FORK_LAYOUT=any skips the check.
+FORK_LAYOUT ?= 0x0000000000000000 0x0000000000039000 0x000000000004b000
+.PHONY: check-layout
+check-layout: $(OUT)/hen.elf
+	@got="$$($(PREFIX)readelf -lW $< | awk '$$1 == "LOAD" { printf "%s ", $$3 }' | sed 's/ $$//')"; \
+	if [ "$(FORK_LAYOUT)" != any ] && [ "$$got" != "$(FORK_LAYOUT)" ]; then \
+	    echo "HEN's segments moved: $$got (the release's: $(FORK_LAYOUT))."; \
+	    echo "Make the fork's code smaller, or FORK_LAYOUT=any to build anyway."; \
+	    exit 1; \
+	fi; echo "HEN's segments: $$got (as the release's)"
 
 clean:
 	rm -rf $(OUT)
