@@ -33,6 +33,8 @@ extern uintptr_t layeredfsCodeFsFileReleaseOriginal
     __attribute__((visibility("hidden")));
 void layeredfsTryPatchCodeFsFile(
     void* file, const LayeredFs::CodeFsMountWorkspace* workspace);
+void layeredfsTryPatchCodeFsPolicy(
+    void* file, const LayeredFs::CodeFsMountWorkspace* workspace);
 uint32_t layeredfsOpenCodeFsPackageFile(
     const LayeredFs::CodeFsMountWorkspace* workspace, uint32_t member,
     LayeredFs::CodeFsFileOutput* output);
@@ -196,8 +198,14 @@ extern "C" uint32_t layeredfsOpenCodeFsFile(
         return 0;
     }
     result = methods.open(filesystem, output, path, mode);
-    if (!result && output && output->value && *output->value)
-        layeredfsTryPatchCodeFsFile(*output->value, lease.workspace);
+    if (!result && output && output->value && *output->value) {
+        // (nx2 fork) main.npdm with the system resource size the exefs
+        // folder names, when it names one (codefs_ips_runtime.cpp)
+        if (sameName(path, "/main.npdm"))
+            layeredfsTryPatchCodeFsPolicy(*output->value, lease.workspace);
+        else
+            layeredfsTryPatchCodeFsFile(*output->value, lease.workspace);
+    }
     releaseCodeFsBinding(&lease);
     return result;
 }
