@@ -61,6 +61,21 @@ bool LayeredFsInstallation::hasRomfsImage(u64 program_id) {
            type == FsDirEntryType_File;
 }
 
+bool LayeredFsInstallation::hasRomfsWhole(u64 program_id) {
+    // (local test change) ".../romfs" + ".whole", beside ".../romfs.bin"
+    char path[LayeredFs::SdTreePathCapacity] = {};
+    constexpr char Suffix[] = ".whole";
+    if (!forwarding_active_ || !serviceIsActive(&sd_.s) ||
+        !formatLayeredFsRomfsRoot(program_id, path))
+        return false;
+    const size_t length = strlen(path);
+    if (length + sizeof(Suffix) > sizeof(path)) return false;
+    memcpy(path + length, Suffix, sizeof(Suffix));
+    FsDirEntryType type = FsDirEntryType_Dir;
+    return R_SUCCEEDED(fsFsGetEntryType(&sd_, path, &type)) &&
+           type == FsDirEntryType_File;
+}
+
 Result LayeredFsInstallation::openRomfsImage(u64 program_id, FsFile* file,
                                              s64* size) {
     char path[LayeredFs::SdTreePathCapacity] = {};
