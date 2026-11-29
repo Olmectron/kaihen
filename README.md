@@ -25,10 +25,14 @@ What it adds, in `sdmc:/kaihen/contents/<folder-id>/`
 | `romfs.whole` | Empty. `romfs.bin` becomes the game's whole RomFS, in place of the installed one, whatever its file count. Per game: a folder without it is unchanged. |
 | `romfs.layer.bin` | Optional, with `romfs.whole`: a second RomFS image laid over `romfs.bin`, such as an update's RomFS kept apart from the base. |
 | `romfs/` | Loose files, as always; with `romfs.whole` they lie over both images. |
+| `exefs/main.npdm.srs.<8 hex digits>` | Empty. The title's own `main.npdm` is served with its system resource size (the word at 0x14 of its META header: the memory the kernel keeps for the process's objects) set to that hexadecimal value, in bytes. Nothing else of it changes. See [System resource size](layeredfs/README.md#system-resource-size-nx2-fork). |
 
 Why: a normal view keeps one range per file it lays over the installed
 RomFS, so a `romfs.bin` holding a whole game of many files (186,808 in one
 case) did not fit the 6 MiB of view space, and the game ran without it.
+And a game run with another title's `main.npdm` gets that title's system
+resource size: a game that asks for more than the title keeps closed as it
+started (16 MiB asked, none kept).
 
 The changes, all marked "(nx2 fork)" in the code:
 
@@ -43,11 +47,18 @@ The changes, all marked "(nx2 fork)" in the code:
   them.
 - `layeredfs/romfs_whole_test.cpp`, `romfs_whole_test.py`, and the
   Makefile's `whole-test`: the host check.
+- `layeredfs/codefs_mount.*` (the `main.npdm.srs.<hex>` name, read as a
+  mark, never served), `codefs_runtime.cpp` and `codefs_ips_runtime.cpp`
+  (`main.npdm` opened from the title and served through a virtual file that
+  reads it and changes those 4 bytes, as an IPS patch is served): the system
+  resource size.
 
 Tested on a Switch 2 with kaiHEN 20261128.1: a game installed at version 0
 loaded its version 2 RomFS of 186,808 files through `romfs.whole` (one
 range); R still opened hbmenu. The layer has passed the host check and
-awaits a test on the console.
+awaits a test on the console. The system resource size was tried on the
+autoloader branch: a game asking for 16 MiB, run over a title keeping none,
+closed at once without it and started with it.
 
 ### Installing and going back
 

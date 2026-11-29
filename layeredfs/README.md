@@ -33,9 +33,30 @@ In a game's folder:
 | `exefs.nsp` | An ExeFS package (PFS0) that replaces all of the game's code files. The files and stubs in `exefs/` apply over it. |
 | `romfs.whole` | (nx2 fork) An empty file. With it, `romfs.bin` is the game's whole RomFS, in place of the installed one. See [Whole RomFS](#whole-romfs-nx2-fork). |
 | `romfs.layer.bin` | (nx2 fork) With `romfs.whole` only: a second RomFS image, laid over the whole `romfs.bin`, under the files in `romfs/`. |
+| `exefs/main.npdm.srs.<hex>` | (nx2 fork) An empty file. The game's own `main.npdm` is served with its system resource size set to `<hex>` (8 hexadecimal digits, in bytes). See [System resource size](#system-resource-size-nx2-fork). |
 
 The game's own `main.npdm` is always used. The system checks its
 signature, so a `main.npdm` in a mod is ignored and cannot be removed.
+
+## System resource size (nx2 fork)
+
+A change of this fork, like Whole RomFS. A tool that runs a game in place
+of another title runs it with that title's `main.npdm`, and so with that
+title's system resource size: the word at offset 0x14 of the META header,
+the memory the kernel keeps for the process's own objects (threads, events,
+memory blocks). A game that needs more than the title keeps closes as it
+starts.
+
+An empty file `exefs/main.npdm.srs.<hex>` (exactly 8 hexadecimal digits:
+`main.npdm.srs.01000000` for 16 MiB) makes the title's `main.npdm` read
+with that word set to the value; every other byte is the title's own. The
+title's file is opened as usual and served through a virtual file, as a
+code file with an IPS patch is: reading the 4 bytes at 0x14 gives the
+value, the size is unchanged. The ACID and ACI, and their signature, are
+not touched, so the services, file system access and kernel capabilities
+stay the title's. The mark is never served as a file (a name with other
+than 8 hexadecimal digits is not a mark, only a file of the folder), and a
+folder without the mark is as in stock kaiHEN.
 
 Patches named by build ID work as in Atmosphère:
 
