@@ -44,15 +44,15 @@ $(OUT):
 $(OUT)/switch.specs: $(LIBOUNCE)/switch.specs | $(OUT)
 	sed 's|%:getenv(DEVKITPRO /libnx/switch.ld)|$(abspath $(LIBOUNCE))/switch.ld|' $< > $@
 
-# (nx2 fork) The objects this fork changes are built for size, so that HEN's
-# text stays below 0x39000 and its segments where the release has them (read-
-# only data at 0x39000, data at 0x4b000): a build whose segments moved a page
-# started and ran games, but R no longer opened hbmenu. FORK_SIZE_FLAGS=-O2
-# builds them as stock kaiHEN does; check-layout below reports the segments.
+# (nx2 fork) Two objects this fork changes are built for size, so that HEN's
+# segments stay where its base has them (text below 0x3e000, read-only data at
+# 0x3e000, data at 0x50000; check-layout below). On this base, all five changed
+# objects at -Os moved the segments a page down, and none at -Os moved the data
+# a page up. Not known to be needed: R stopped opening hbmenu with an earlier
+# build, but that build was on another base than the card's RO and bootstrap.
+# It costs nothing, so it is kept. FORK_SIZE_FLAGS= builds them as the base does.
 FORK_SIZE_FLAGS ?= -Os
-FORK_OBJECTS := $(OUT)/layeredfs_snapshot.o $(OUT)/romfs_whole.o \
-                $(OUT)/layeredfs_views.o $(OUT)/layeredfs_controller.o \
-                $(OUT)/layeredfs_service_catalog.o
+FORK_OBJECTS := $(OUT)/layeredfs_snapshot.o $(OUT)/romfs_whole.o
 $(FORK_OBJECTS): CXXFLAGS += $(FORK_SIZE_FLAGS)
 
 $(OUT)/%.o: source/%.cpp | $(OUT)
@@ -90,18 +90,19 @@ $(OUT)/main: $(OUT)/hen.elf
 	$(MAKE) --no-print-directory check-layout
 	$(DEVKITPRO)/tools/bin/elf2nso $< $@
 
-# (nx2 fork) HEN's segments where release 20261128.1 has them: text from 0,
-# read-only data from 0x39000, data from 0x4b000 (see FORK_SIZE_FLAGS above).
+# (nx2 fork) HEN's segments where its base has them (SeanHeuc/kaihen 8e45aba,
+# the civ-autoloader's kaiHEN, on release 20261128.1): text from 0, read-only
+# data from 0x3e000, data from 0x50000 (see FORK_SIZE_FLAGS above).
 # FORK_LAYOUT=any skips the check.
-FORK_LAYOUT ?= 0x0000000000000000 0x0000000000039000 0x000000000004b000
+FORK_LAYOUT ?= 0x0000000000000000 0x000000000003e000 0x0000000000050000
 .PHONY: check-layout
 check-layout: $(OUT)/hen.elf
 	@got="$$($(PREFIX)readelf -lW $< | awk '$$1 == "LOAD" { printf "%s ", $$3 }' | sed 's/ $$//')"; \
 	if [ "$(FORK_LAYOUT)" != any ] && [ "$$got" != "$(FORK_LAYOUT)" ]; then \
-	    echo "HEN's segments moved: $$got (the release's: $(FORK_LAYOUT))."; \
+	    echo "HEN's segments moved: $$got (its base's: $(FORK_LAYOUT))."; \
 	    echo "Make the fork's code smaller, or FORK_LAYOUT=any to build anyway."; \
 	    exit 1; \
-	fi; echo "HEN's segments: $$got (as the release's)"
+	fi; echo "HEN's segments: $$got (as its base's)"
 
 clean:
 	rm -rf $(OUT)

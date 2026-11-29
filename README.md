@@ -4,8 +4,15 @@ kaiHEN改変 is a homebrew environment and minimal custom firmware for Switch 2.
 
 ## About this fork (nx2)
 
-This is a fork of [ouncebrew/kaihen](https://github.com/ouncebrew/kaihen),
-on branch `nx2-whole-romfs`, based on the release `20261128.1`. It changes
+This is a fork of [ouncebrew/kaihen](https://github.com/ouncebrew/kaihen).
+This branch, `nx2-whole-romfs-autoloader`, is based on the kaiHEN that
+[civ-autoloader](https://github.com/SeanHeuc/civ-autoloader) v1.3-beta
+installs ([SeanHeuc/kaihen](https://github.com/SeanHeuc/kaihen) `8e45aba`,
+release `20261128.1` with its Switch 1 R-launch and donor-stamp changes):
+use it with the autoloader's RO and bootstrap, which are not changed here.
+Branch `nx2-whole-romfs` has the same changes on ouncebrew's `20261128.1`,
+for its own RO and bootstrap. A HEN from one base with the other base's RO
+and bootstrap started and ran games, but R did not open hbmenu. It changes
 only HEN's LayeredFS views, for tools that run a game from SD card files
 (such as nx2-layered). Everything else is stock kaiHEN, and a game folder
 that does not use the new files behaves exactly as with stock kaiHEN.
@@ -54,25 +61,25 @@ nothing is installed to the system.
 
 Build HEN against the same libounce as the kaiHEN release it replaces:
 release `20261128.1` lists libounce `20261127-1` in
-`sdmc:/kaihen/system.json`. HEN links libounce statically. A HEN built
-against an older libounce (`20261123`) started and ran games, but R did not
-open hbmenu in three tries (not retried with the launch order above). With the matching libounce, the stock sources build
-to the release's HEN byte for byte except for the build ID.
+`sdmc:/kaihen/system.json`. HEN links libounce statically. With the matching
+libounce, ouncebrew's sources build to its release's HEN byte for byte except
+for the build ID; the autoloader's build to a HEN of the same segments and
+strings, its instructions scheduled differently (another compiler).
 
 ```sh
 make -C hen LIBOUNCE=/path/to/libounce-20261127
 ```
 
-This fork also keeps HEN's segments where the release has them: text from
-0, read-only data from `0x39000`, data from `0x4b000`. A build whose text
-grew past `0x39000` moved the other segments a page up, and R seemed not to
-open hbmenu with it; later R did open hbmenu with that same build, so the
-cause is not confirmed (after kaiHEN starts, only a game's second launch
-with R opens hbmenu, which may explain both failures). Keeping the
-release's layout costs nothing, so the objects this fork changes are built
-with `-Os` (`FORK_SIZE_FLAGS` in `hen/Makefile`; same code, built for size),
-and the build stops when the segments move (`make -C hen check-layout`;
-`FORK_LAYOUT=any` skips it).
+Replace only `sdmc:/kaihen/bin/hen/main`, and use the HEN of the branch whose
+base matches the card's RO and bootstrap (see above): that mismatch, not the
+fork's changes, is what kept R from opening hbmenu in the first tests.
+
+The fork also keeps HEN's segments where its base has them (on this branch:
+text from 0, read-only data from `0x3e000`, data from `0x50000`). That is
+not known to be needed, but it costs nothing: two of the objects this fork
+changes are built with `-Os` (`FORK_SIZE_FLAGS` and `FORK_OBJECTS` in
+`hen/Makefile`; same code, built for size), and the build stops when the
+segments move (`make -C hen check-layout`; `FORK_LAYOUT=any` skips it).
 
 ## Warning
 
