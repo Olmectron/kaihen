@@ -61,32 +61,52 @@ bool LayeredFsInstallation::hasRomfsImage(u64 program_id) {
            type == FsDirEntryType_File;
 }
 
-bool LayeredFsInstallation::hasRomfsWhole(u64 program_id) {
-    // (local test change) ".../romfs" + ".whole", beside ".../romfs.bin"
+// (nx2 fork) Whether a file sits beside the title's romfs folder, as
+// ".../romfs" + suffix.
+static bool hasRomfsSibling(FsFileSystem* sd, u64 program_id,
+                            const char* suffix) {
     char path[LayeredFs::SdTreePathCapacity] = {};
-    constexpr char Suffix[] = ".whole";
-    if (!forwarding_active_ || !serviceIsActive(&sd_.s) ||
-        !formatLayeredFsRomfsRoot(program_id, path))
-        return false;
-    const size_t length = strlen(path);
-    if (length + sizeof(Suffix) > sizeof(path)) return false;
-    memcpy(path + length, Suffix, sizeof(Suffix));
     FsDirEntryType type = FsDirEntryType_Dir;
-    return R_SUCCEEDED(fsFsGetEntryType(&sd_, path, &type)) &&
+    return formatLayeredFsRomfsSiblingPath(program_id, suffix, path) &&
+           R_SUCCEEDED(fsFsGetEntryType(sd, path, &type)) &&
            type == FsDirEntryType_File;
 }
 
-Result LayeredFsInstallation::openRomfsImage(u64 program_id, FsFile* file,
-                                             s64* size) {
+// Opens a file beside the title's romfs folder for reading, with its size.
+static Result openRomfsSibling(FsFileSystem* sd, u64 program_id,
+                               const char* suffix, FsFile* file, s64* size) {
     char path[LayeredFs::SdTreePathCapacity] = {};
-    if (!forwarding_active_ || !serviceIsActive(&sd_.s) || !file || !size ||
-        !formatLayeredFsRomfsImagePath(program_id, path))
+    if (!formatLayeredFsRomfsSiblingPath(program_id, suffix, path))
         return InvalidState;
-    Result result = fsFsOpenFile(&sd_, path, FsOpenMode_Read, file);
+    Result result = fsFsOpenFile(sd, path, FsOpenMode_Read, file);
     if (R_FAILED(result)) return result;
     result = fsFileGetSize(file, size);
     if (R_FAILED(result)) fsFileClose(file);
     return result;
+}
+
+bool LayeredFsInstallation::hasRomfsWhole(u64 program_id) {
+    return forwarding_active_ && serviceIsActive(&sd_.s) &&
+           hasRomfsSibling(&sd_, program_id, ".whole");
+}
+
+bool LayeredFsInstallation::hasRomfsLayer(u64 program_id) {
+    return forwarding_active_ && serviceIsActive(&sd_.s) &&
+           hasRomfsSibling(&sd_, program_id, ".layer.bin");
+}
+
+Result LayeredFsInstallation::openRomfsImage(u64 program_id, FsFile* file,
+                                             s64* size) {
+    if (!forwarding_active_ || !serviceIsActive(&sd_.s) || !file || !size)
+        return InvalidState;
+    return openRomfsSibling(&sd_, program_id, ".bin", file, size);
+}
+
+Result LayeredFsInstallation::openRomfsLayer(u64 program_id, FsFile* file,
+                                             s64* size) {
+    if (!forwarding_active_ || !serviceIsActive(&sd_.s) || !file || !size)
+        return InvalidState;
+    return openRomfsSibling(&sd_, program_id, ".layer.bin", file, size);
 }
 
 Result LayeredFsInstallation::writeMetadataCache(const char* sd_path,

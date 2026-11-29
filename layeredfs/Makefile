@@ -19,7 +19,7 @@ all: build/codefs-view-test build/codefs-scan-test \
      build/codefs-nso-test build/codefs-nso.a64.o \
      build/codefs-ips-test build/codefs-ips.a64.o \
      build/sd-tree-scan-test build/sd-tree-scan.a64.o \
-     build/romfs-compose-test \
+     build/romfs-compose-test build/romfs-whole-test \
      build/fs-arena-test build/fs-arena.a64.o \
      build/sd-file-catalog-test build/sd-file-catalog.a64.o \
      build/romfs-mount-bindings-test build/romfs-mount-bindings.a64.o \
@@ -130,6 +130,20 @@ build/romfs-compose-test: romfs_compose.cpp romfs_compose.hpp \
                           resident_package.hpp build/romfs-path.host.o | build
 	$(CXX) $(CXXFLAGS) romfs_compose.cpp romfs_list.cpp romfs_compose_test.cpp \
 	    resident_package.cpp build/romfs-path.host.o -o $@
+
+# (nx2 fork) Whole-RomFS views: romfs_whole_test.py builds RomFS images, runs
+# this program on them and compares every file of each view it writes
+# (README.md, "Whole RomFS"). `make whole-test` runs both.
+build/romfs-whole-test: romfs_whole.cpp romfs_whole.hpp romfs_whole_test.cpp \
+                        romfs_compose.cpp romfs_compose.hpp \
+                        romfs_list.cpp romfs_list.hpp resident_package.cpp \
+                        resident_package.hpp build/romfs-path.host.o | build
+	$(CXX) $(CXXFLAGS) romfs_whole.cpp romfs_whole_test.cpp romfs_compose.cpp \
+	    romfs_list.cpp resident_package.cpp build/romfs-path.host.o -o $@
+
+.PHONY: whole-test
+whole-test: build/romfs-whole-test
+	python3 romfs_whole_test.py build/romfs-whole-test
 
 build/romfs-mount-plan-test: romfs_mount_plan.cpp romfs_mount_plan.hpp \
                              romfs_mount_plan_test.cpp sd_file_catalog.cpp \
