@@ -195,3 +195,14 @@ bool formatLayeredFsRomfsImagePath(
     std::memcpy(output + length, ImageSuffix, sizeof(ImageSuffix));
     return true;
 }
+
+bool formatLayeredFsRomfsSiblingPath(
+    u64 program_id, const char* suffix,
+    char (&output)[LayeredFs::SdTreePathCapacity]) {
+    if (!suffix || !formatRootPath(program_id, output)) return false;
+    const size_t length = std::strlen(output);
+    const size_t extra = std::strlen(suffix);
+    if (length + extra + 1 > sizeof(output)) return false;
+    std::memcpy(output + length, suffix, extra + 1);
+    return true;
+}

@@ -120,8 +120,31 @@ bool formatPackagePath(const char (&loose_path)[CodeFsModPathCapacity],
     return true;
 }
 
+/// (nx2 fork) Whether name is "main.npdm.srs." and eight hex digits, giving
+/// the system resource size to put in main.npdm's META header.
+bool policySrsName(const char* name, uint32_t* value) {
+    constexpr char Prefix[] = "main.npdm.srs.";
+    constexpr size_t PrefixLength = sizeof(Prefix) - 1;
+    for (size_t index = 0; index < PrefixLength; index++)
+        if (name[index] != Prefix[index]) return false;
+    uint32_t parsed = 0;
+    for (size_t index = 0; index < 8; index++) {
+        const char ch = name[PrefixLength + index];
+        const uint32_t digit = ch >= '0' && ch <= '9' ? ch - '0'
+            : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10
+            : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : 16;
+        if (digit > 15) return false;
+        parsed = parsed << 4 | digit;
+    }
+    if (name[PrefixLength + 8]) return false;
+    *value = parsed;
+    return true;
+}
+
 /// Splits the exefs folder's files into loose files and stubs. A stub's name
-/// is cut in place to the name it hides ("subsdk9.stub" to "subsdk9").
+/// is cut in place to the name it hides ("subsdk9.stub" to "subsdk9"). (nx2
+/// fork) A "main.npdm.srs.<hex>" file is neither: it gives the system
+/// resource size for main.npdm (CodeFsMountWorkspace::policy_srs).
 void splitStubs(CodeFsMountWorkspace* workspace, size_t* loose_count,
                 size_t* stub_count) {
     constexpr char Suffix[] = ".stub";
@@ -130,6 +153,10 @@ void splitStubs(CodeFsMountWorkspace* workspace, size_t* loose_count,
     *stub_count = 0;
     for (size_t index = 0; index < workspace->loose_count; index++) {
         CodeFsScannedFile& file = workspace->loose_files[index];
+        if (policySrsName(file.name, &workspace->policy_srs)) {
+            workspace->policy_srs_set = true;
+            continue;
+        }
         size_t length = 0;
         while (file.name[length]) length++;
         bool stub = length > SuffixLength;
@@ -162,6 +189,9 @@ void resetWorkspace(CodeFsMountWorkspace* workspace) {
     workspace->native_count = 0;
     workspace->program_id = 0;
     workspace->rtld_path[0] = '\0';
+    // (nx2 fork) The system resource size a main.npdm.srs.<hex> file gives.
+    workspace->policy_srs = 0;
+    workspace->policy_srs_set = false;
 }
 
 /// The size of nx-hbloader on SD, or false when it cannot be opened.

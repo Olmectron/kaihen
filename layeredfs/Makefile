@@ -19,7 +19,7 @@ all: build/codefs-view-test build/codefs-scan-test \
      build/codefs-nso-test build/codefs-nso.a64.o \
      build/codefs-ips-test build/codefs-ips.a64.o \
      build/sd-tree-scan-test build/sd-tree-scan.a64.o \
-     build/romfs-compose-test \
+     build/romfs-compose-test build/romfs-whole-test \
      build/fs-arena-test build/fs-arena.a64.o \
      build/sd-file-catalog-test build/sd-file-catalog.a64.o \
      build/romfs-mount-bindings-test build/romfs-mount-bindings.a64.o \
@@ -131,6 +131,20 @@ build/romfs-compose-test: romfs_compose.cpp romfs_compose.hpp \
 	$(CXX) $(CXXFLAGS) romfs_compose.cpp romfs_list.cpp romfs_compose_test.cpp \
 	    resident_package.cpp build/romfs-path.host.o -o $@
 
+# (nx2 fork) Whole-RomFS views: romfs_whole_test.py builds RomFS images, runs
+# this program on them and compares every file of each view it writes
+# (README.md, "Whole RomFS"). `make whole-test` runs both.
+build/romfs-whole-test: romfs_whole.cpp romfs_whole.hpp romfs_whole_test.cpp \
+                        romfs_compose.cpp romfs_compose.hpp \
+                        romfs_list.cpp romfs_list.hpp resident_package.cpp \
+                        resident_package.hpp build/romfs-path.host.o | build
+	$(CXX) $(CXXFLAGS) romfs_whole.cpp romfs_whole_test.cpp romfs_compose.cpp \
+	    romfs_list.cpp resident_package.cpp build/romfs-path.host.o -o $@
+
+.PHONY: whole-test
+whole-test: build/romfs-whole-test
+	python3 romfs_whole_test.py build/romfs-whole-test
+
 build/romfs-mount-plan-test: romfs_mount_plan.cpp romfs_mount_plan.hpp \
                              romfs_mount_plan_test.cpp sd_file_catalog.cpp \
                              sd_tree_scan.cpp fs_arena.cpp \
@@ -189,9 +203,12 @@ build/codefs-identity.a64.o: codefs_identity.cpp codefs_identity.hpp | build
 	    -Wall -Wextra -Werror -MMD -MP -ffreestanding -fno-builtin \
 	    -fno-exceptions -fno-rtti -fPIE -c $< -o $@
 
+FORK_RESIDENT_SIZE_FLAGS ?= -Os
+# (nx2 fork) FORK_RESIDENT_SIZE_FLAGS: two resident objects this fork changes
+# (codefs-mount and codefs-ips-runtime) are built for size; see below.
 build/codefs-mount.a64.o: codefs_mount.cpp codefs_mount.hpp \
                           codefs_identity.hpp codefs_scan.hpp | build
-	$(A64_PREFIX)g++ $(SWITCH2_CPU) -mtp=soft -std=gnu++20 -O2 \
+	$(A64_PREFIX)g++ $(SWITCH2_CPU) -mtp=soft -std=gnu++20 -O2 $(FORK_RESIDENT_SIZE_FLAGS) \
 	    -Wall -Wextra -Werror -MMD -MP -ffreestanding -fno-builtin \
 	    -fno-exceptions -fno-rtti -fPIE -c $< -o $@
 
@@ -208,9 +225,13 @@ build/codefs-runtime.a64.o: codefs_runtime.cpp codefs_bindings.hpp \
 	    -fno-exceptions -fno-rtti -fPIE -mbranch-protection=bti \
 	    -c $< -o $@
 
+# (nx2 fork) The resident object this fork adds the most to (main.npdm's system
+# resource size) is built for size, so that HEN's read-only data, which embeds
+# the resident, keeps the segments where the base has them (hen/Makefile,
+# check-layout). FORK_RESIDENT_SIZE_FLAGS= builds it as the base does.
 build/codefs-ips-runtime.a64.o: codefs_ips_runtime.cpp codefs_bindings.hpp \
                                 codefs_ips.hpp codefs_nso.hpp fs_arena.hpp | build
-	$(A64_PREFIX)g++ $(A64_RESIDENT_FLAGS) -c $< -o $@
+	$(A64_PREFIX)g++ $(A64_RESIDENT_FLAGS) $(FORK_RESIDENT_SIZE_FLAGS) -c $< -o $@
 
 build/codefs-package.a64.o: codefs_package.cpp codefs_package.hpp | build
 	$(A64_PREFIX)g++ $(A64_RESIDENT_FLAGS) -c $< -o $@

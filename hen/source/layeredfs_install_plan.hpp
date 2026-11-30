@@ -92,9 +92,18 @@ class LayeredFsInstallation {
         u64 program_id, LayeredFsLooseCatalog* catalog);
     /// True when the title has a RomFS image (romfs.bin) on SD.
     bool hasRomfsImage(u64 program_id);
+    /// (nx2 fork) True when romfs.whole sits beside the title's romfs.bin:
+    /// the image is then the game's whole RomFS, in place of the installed
+    /// one (see layeredfs/README.md, "Whole RomFS").
+    bool hasRomfsWhole(u64 program_id);
+    /// (nx2 fork) True when the title has a second RomFS image,
+    /// romfs.layer.bin, laid over a whole romfs.bin.
+    bool hasRomfsLayer(u64 program_id);
     /// Opens the title's RomFS image for reading. FS's path-not-found result
     /// when it has none.
     Result openRomfsImage(u64 program_id, FsFile* file, s64* size);
+    /// (nx2 fork) Opens the title's romfs.layer.bin for reading.
+    Result openRomfsLayer(u64 program_id, FsFile* file, s64* size);
     /// Writes a view's metadata cache file (LayeredFsMetadataCacheDirectory).
     Result writeMetadataCache(const char* sd_path, const u8* bytes,
                               size_t size);

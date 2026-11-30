@@ -31,9 +31,32 @@ In a game's folder:
 | `romfs.bin` | A RomFS image. Its files replace or add to the game's, and files in `romfs/` take precedence over it. |
 | `exefs/` | Each file replaces the game's code file of that name (`main`, `rtld`, `sdk`, `subsdk0` and so on). A file named `<name>.stub` removes the game's `<name>`. |
 | `exefs.nsp` | An ExeFS package (PFS0) that replaces all of the game's code files. The files and stubs in `exefs/` apply over it. |
+| `romfs.whole` | (nx2 fork) An empty file. With it, `romfs.bin` is the game's whole RomFS, in place of the installed one. See [Whole RomFS](#whole-romfs-nx2-fork). |
+| `romfs.layer.bin` | (nx2 fork) With `romfs.whole` only: a second RomFS image, laid over the whole `romfs.bin`, under the files in `romfs/`. |
+| `exefs/main.npdm.srs.<hex>` | (nx2 fork) An empty file. The game's own `main.npdm` is served with its system resource size set to `<hex>` (8 hexadecimal digits, in bytes). See [System resource size](#system-resource-size-nx2-fork). |
 
 The game's own `main.npdm` is always used. The system checks its
 signature, so a `main.npdm` in a mod is ignored and cannot be removed.
+
+## System resource size (nx2 fork)
+
+A change of this fork, like Whole RomFS. A tool that runs a game in place
+of another title runs it with that title's `main.npdm`, and so with that
+title's system resource size: the word at offset 0x14 of the META header,
+the memory the kernel keeps for the process's own objects (threads, events,
+memory blocks). A game that needs more than the title keeps closes as it
+starts.
+
+An empty file `exefs/main.npdm.srs.<hex>` (exactly 8 hexadecimal digits:
+`main.npdm.srs.01000000` for 16 MiB) makes the title's `main.npdm` read
+with that word set to the value; every other byte is the title's own. The
+title's file is opened as usual and served through a virtual file, as a
+code file with an IPS patch is: reading the 4 bytes at 0x14 gives the
+value, the size is unchanged. The ACID and ACI, and their signature, are
+not touched, so the services, file system access and kernel capabilities
+stay the title's. The mark is never served as a file (a name with other
+than 8 hexadecimal digits is not a mark, only a file of the folder), and a
+folder without the mark is as in stock kaiHEN.
 
 Patches named by build ID work as in Atmosphère:
 
@@ -45,6 +68,70 @@ Patches named by build ID work as in Atmosphère:
 A patch's file name is the build ID in hex, followed by `.ips` or `.ips32`
 (the IPS32 format). Trailing zero bytes of the ID can be left out. `<name>`
 is any folder name, so each patch set can have its own folder.
+
+## Whole RomFS (nx2 fork)
+
+This section, and everything marked "(nx2 fork)" in the code, is a change
+of this fork; stock kaiHEN does not have it. A folder without `romfs.whole`
+works exactly as in stock kaiHEN.
+
+A normal view lays `romfs.bin` and `romfs/` over the game's installed RomFS,
+and keeps one range per file it lays. A `romfs.bin` that holds a whole game
+(a dump of another version of it, or another game run in the installed
+game's place) then costs a range for each of its files, and a game of
+186,808 files did not fit the view space (6 MiB; see
+[RomFS views](#romfs-views)): the game ran without its mods.
+
+An empty `romfs.whole` beside `romfs.bin` changes that:
+
+```
+sdmc:/kaihen/contents/<folder-id>/
+    romfs.bin        a whole RomFS: it replaces the installed one
+    romfs.whole      empty: marks romfs.bin as whole
+    romfs.layer.bin  optional: a second RomFS image over romfs.bin
+    romfs/           optional: loose files over both
+```
+
+- `romfs.bin` becomes the base of the view, in place of the installed RomFS.
+  The installed RomFS is still opened, since the view binds to it (its size
+  and signature, as for any view), but none of its bytes are read.
+- `romfs.layer.bin` and the loose files are composed over `romfs.bin`
+  exactly as a normal view composes its mods over the installed RomFS
+  (`romfs_compose`). A loose file shadows the layer's file of the same path,
+  and the layer's file shadows the base's. As with any mod, a file can be
+  replaced or added, not removed.
+- Only what the layers change gets ranges. Every byte that a normal view
+  would read from the installed RomFS (the original data and tables) is read
+  from `romfs.bin` at the same offset instead, and every gap between the
+  ranges is mapped to `romfs.bin` too (`romfs_whole.cpp`), so the view's
+  size follows what the layers change, not how many files the base has.
+  With no layer and no loose file, the view is one range over the image.
+- The view is at least as large as the installed RomFS, which the resident
+  requires; bytes past the end of `romfs.bin` belong to no file, and are read
+  from the image's start so that every SD read stays inside the file.
+
+What fits: a base of any file count. A layer costs about four ranges per
+file it changes (the data, and the entry patches that move it), so a layer
+of a few thousand files is fine, while a layer that changes every file of a
+large game is not: merge such an update into `romfs.bin` instead.
+
+Examples:
+
+- A game installed at an older version, run with a newer one: the newer
+  version's whole RomFS (the base and its update merged) as `romfs.bin`.
+- A game whose update replaces a few large files: the base RomFS as
+  `romfs.bin` and the update's RomFS as `romfs.layer.bin`, with no merged
+  copy of the two.
+- Mods for either: loose files in `romfs/`, as usual.
+
+`status.txt` says when a game used it: "romfs.bin as the whole RomFS" and,
+with a layer, "romfs.layer.bin over it".
+
+The host check `make whole-test` (`romfs_whole_test.py` with
+`romfs_whole_test.cpp`) builds images, composes a layer and loose files over
+a whole image as HEN does, checks that the ranges cover the whole view with
+no range left to the installed RomFS and none reading past its file, and
+compares every file of each view with what was laid.
 
 ## When changes apply
 

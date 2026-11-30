@@ -45,6 +45,11 @@ struct CodeFsMountWorkspace {
     size_t native_count;
     size_t view_count;
     uint64_t program_id;
+    /// (nx2 fork) The system resource size Loader is to read in main.npdm's
+    /// META header (its word at 0x14), when the exefs folder names one with
+    /// an empty "main.npdm.srs.<8 hex digits>" file (see README.md).
+    uint32_t policy_srs;
+    bool policy_srs_set;
 };
 
 enum class CodeFsMountStatus {

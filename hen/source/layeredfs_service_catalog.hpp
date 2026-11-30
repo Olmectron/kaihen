@@ -61,3 +61,10 @@ bool formatLayeredFsRomfsRoot(
 /// and over the game's, as with Atmosphere's romfs.bin.
 bool formatLayeredFsRomfsImagePath(
     u64 program_id, char (&output)[LayeredFs::SdTreePathCapacity]);
+
+/// (nx2 fork) Formats the path of a file beside the title's romfs folder:
+/// "/kaihen/contents/<id>/romfs" followed by suffix, such as ".whole" or
+/// ".layer.bin".
+bool formatLayeredFsRomfsSiblingPath(
+    u64 program_id, const char* suffix,
+    char (&output)[LayeredFs::SdTreePathCapacity]);
