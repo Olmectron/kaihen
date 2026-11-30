@@ -81,6 +81,13 @@ patches, without a plugin process. This folder holds the code that runs in
 FS (the resident) and the code HEN uses to build and install it. HEN's own
 orchestration is in `../hen/source/layeredfs_*`.
 
+An R launch of a Switch 1 game also uses the ExeFS view. HEN names the game
+in the CodeFS binding table before it releases Loader, and the game's code
+mounts serve nx-hbloader (`/kaihen/bin/game/main`) as its `rtld`, without
+the game's mods (`prepareCodeFsHomebrewMount`). `rtld` runs first, so the
+process starts in nx-hbloader, with the game's own signed `main.npdm`. HEN
+clears the record once the process exists.
+
 The folder ID is `contentsFolderId` in `storage_bindings.cpp`. Besides
 `disabled` and `status.txt`, `/kaihen/layeredfs/` holds `cache/`, each live
 view's metadata, which HEN empties at boot. Homebrew can read LayeredFS's

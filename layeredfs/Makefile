@@ -371,7 +371,7 @@ build/builtin-resident.elf: build/builtin-resident-header.o \
 
 build/builtin-resident.bin: build/builtin-resident.elf
 	$(A64_PREFIX)objcopy -O binary $< $@
-	@test $$(stat -c%s $@) -le $$(($(BUILTIN_CODE_SIZE)))
+	@test $$(wc -c < $@) -le $$(($(BUILTIN_CODE_SIZE)))
 
 # The tail resident uses the tiny code model, which addresses everything
 # PC-relatively at byte granularity, so the same image runs at any 4-byte

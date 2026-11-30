@@ -28,7 +28,8 @@ homebrew might write to your Switch 2 and brick it forever, so be warned.
 
 HEN is started from various acquisition tools available for Switch 2. Run a
 native game by holding R. The second launch and onwards will launch into
-hbmenu.
+hbmenu. Holding R on a 64-bit Switch 1 game, or on a Switch 2 Edition that
+runs as one, opens hbmenu too, while LayeredFS is on.
 
 A Switch 1 game started with R held launches into hbmenu when a donor
 package is on the SD card: its own at `/kaihen/bin/s1/<program ID>.nsp`, or

@@ -7,7 +7,6 @@
 #include "../../common/package.hpp"
 #include "../../common/loader_gate.hpp"
 #include "game_trace.hpp"
-#include "donor_build.hpp"
 
 using GameMemory = ounce::RetainedMemory<ounce::MemoryWriter::RoProcess>;
 using GameGate = ounce::LoaderGate<ounce::MemoryWriter::RoProcess>;
@@ -52,6 +51,10 @@ class GameArm {
         /// A game's code mount whose content attributes HEN does not
         /// handle. HEN releases Loader so that the game starts natively.
         UnsupportedGame = 2,
+        /// A Switch 1 game's code mount (01 ID, no content attributes).
+        /// HEN has LayeredFS serve nx-hbloader as the game's rtld, then
+        /// releases Loader.
+        Switch1Game = 3,
     };
 
     enum class InputChoice {
@@ -68,7 +71,6 @@ class GameArm {
         WaitRequest,
         WaitProcess,
         CapturePolicy,
-        BuildDonor,
         WaitExit,
         RecoveringGate,
         Fault,
@@ -80,12 +82,9 @@ class GameArm {
     Result receiveGameMount();
     Result waitForProcess();
     Result capturePolicy();
-    Result buildDonor();
-    void endDonorBuild();
     Result pollProcessExit();
-    Result pollSwitch1Refusal();
-    Result endLaunch();
     Result publishCodeFsDonor(u64 object);
+    Result publishHomebrewProgram(u64 program_id);
     Result restoreGate(Result result, State on_success = State::WaitProcess);
     void resumeAfterRestore(State target);
     Result inspectGameRequest(const u8 request[ounce::LoaderRequestSize], GameRequest& kind,
@@ -106,6 +105,7 @@ class GameArm {
     Handle loader_root_ = INVALID_HANDLE;
     u64 layeredfs_binding_table_ = 0;
     u64 published_donor_object_ = 0;
+    u64 published_homebrew_program_ = 0;
     ounce::DomainMountConfig current_mount_ = {};
     std::optional<GameMemory> memory_;
     std::optional<GamePackage> package_;
@@ -134,20 +134,6 @@ class GameArm {
     bool capture_pending_ = false;
     u32 capture_attempts_ = 0;
     u64 capture_next_tick_ = 0;
-    /// This Switch 1 launch opened no donor, so its running process is to
-    /// build the shared default donor.
-    bool donor_build_pending_ = false;
-    /// A default donor build has started in this HEN session; there is never
-    /// a second one.
-    bool donor_build_tried_ = false;
-    /// The donor directory matched the hbloader when HEN started, so stale
-    /// donors have been cleared.
-    bool donor_stamp_ready_ = false;
-    std::optional<Switch1DonorBuild> donor_build_;
-    /// When an armed Switch 1 launch was first seen without its code mount.
-    u64 code_closed_tick_ = 0;
-    /// When pollSwitch1Refusal next looks for that code mount.
-    u64 refusal_next_tick_ = 0;
     Result recovery_primary_result_ = 0;
     State recovery_target_ = State::Fault;
     Result last_restore_result_ = 0;

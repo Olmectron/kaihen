@@ -42,13 +42,23 @@ const CodeFsFileSpec patch_files[] = {{"12ab.ips", 16}};
 FakeDirectory patch_root = {};
 FakeDirectory patch_set = {};
 
-/// The native policy, or the package on SD.
+/// nx-hbloader on SD, when present.
+bool loader_exists = true;
+int loader_file = 3;
+constexpr int64_t LoaderSize = 0x12000;
+
+/// The native policy, nx-hbloader, or the package on SD.
 uint32_t openFile(void* fs, CodeFsFileOutput* out, const char* path,
                   uint32_t mode) {
     assert(mode == 1);
     if (fs == &native_fs) {
         assert(std::strcmp(path, "/main.npdm") == 0);
         *out->value = policy;
+        return 0;
+    }
+    if (fs == &sd_fs && std::strcmp(path, HomebrewLoaderPath) == 0) {
+        if (!loader_exists) return 0x202;
+        *out->value = &loader_file;
         return 0;
     }
     assert(fs == &sd_fs && std::strcmp(path, PackagePath) == 0);
@@ -70,12 +80,18 @@ uint32_t readFile(void* file, uint64_t* count, int64_t offset,
 }
 
 uint32_t sizeFile(void* file, int64_t* out) {
+    if (file == &loader_file) {
+        *out = LoaderSize;
+        return 0;
+    }
     assert(file == policy || file == &package);
     *out = file == policy ? sizeof(policy) : package.size();
     return 0;
 }
 
-void releaseFile(void* file) { assert(file == policy || file == &package); }
+void releaseFile(void* file) {
+    assert(file == policy || file == &package || file == &loader_file);
+}
 
 /// A PFS0 holding the named members, each size bytes long.
 std::vector<uint8_t> buildPackage(const std::vector<CodeFsFileSpec>& members) {
@@ -286,4 +302,54 @@ int main() {
     assert(result.identity_status ==
            CodeFsIdentityStatus::RequestedProgramMismatch);
     assert(workspace.view_count == 0);
+
+    // An R launch of a 64-bit Switch 1 game: the native ExeFS with
+    // nx-hbloader as rtld, and none of the game's mods.
+    const uint64_t switch1_id = 0x010056b015fe8000ull;
+    std::memcpy(policy + 0x90, &switch1_id, sizeof(switch1_id));
+    policy[0xc] = 1;
+    loose_folder_exists = true;
+    result = prepareCodeFsHomebrewMount(&native_fs, &sd_fs, switch1_id,
+                                        file_methods, directory_methods,
+                                        &workspace);
+    assert(result.status == CodeFsMountStatus::Ready);
+    assert(workspace.program_id == switch1_id);
+    assert(std::strcmp(workspace.rtld_path, HomebrewLoaderPath) == 0);
+    assert(workspace.view_count == 4 && workspace.native_count == 3);
+    assert(workspace.loose_count == 0 && workspace.patch_count == 0 &&
+           !workspace.has_package);
+    const CodeFsViewEntry* rtld = findCodeFsViewEntry(
+        workspace.view, workspace.view_count, "/rtld");
+    assert(rtld && rtld->size == LoaderSize &&
+           rtld->source == CodeFsSource::Loose);
+    const CodeFsViewEntry* native_main = findCodeFsViewEntry(
+        workspace.view, workspace.view_count, "/main");
+    assert(native_main && native_main->source == CodeFsSource::Native &&
+           native_main->size == 100);
+
+    // A 32-bit game cannot run nx-hbloader: it starts normally.
+    policy[0xc] = 0;
+    result = prepareCodeFsHomebrewMount(&native_fs, &sd_fs, switch1_id,
+                                        file_methods, directory_methods,
+                                        &workspace);
+    assert(result.status == CodeFsMountStatus::NativeOnly);
+    assert(workspace.view_count == 0 && workspace.rtld_path[0] == '\0');
+
+    // Without nx-hbloader on SD the game starts normally too.
+    policy[0xc] = 1;
+    loader_exists = false;
+    result = prepareCodeFsHomebrewMount(&native_fs, &sd_fs, switch1_id,
+                                        file_methods, directory_methods,
+                                        &workspace);
+    assert(result.status == CodeFsMountStatus::NativeOnly);
+    assert(workspace.view_count == 0);
+
+    // The policy must name the program being mounted.
+    loader_exists = true;
+    result = prepareCodeFsHomebrewMount(&native_fs, &sd_fs, program_id,
+                                        file_methods, directory_methods,
+                                        &workspace);
+    assert(result.status == CodeFsMountStatus::NativeOnly);
+    assert(result.identity_status ==
+           CodeFsIdentityStatus::RequestedProgramMismatch);
 }

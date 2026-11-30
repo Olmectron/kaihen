@@ -2,8 +2,6 @@
 #include <cstring>
 #include <switch.h>
 #include "game_arm.hpp"
-#include "game_title.hpp"
-#include "log.hpp"
 #include "layeredfs_heap_channel.hpp"
 #include "../../layeredfs/codefs_bindings.hpp"
 #include "../../layeredfs/program_id.hpp"
@@ -23,9 +21,11 @@ constexpr Result PathNotFound = MAKERESULT(2, 1);
 /// The content attributes of the game's code file system, in Loader's
 /// OpenCodeFileSystem request and in readSignedPolicy.
 constexpr u32 GameAttributes = 1;
+/// The content attributes of a Switch 1 game's code mount.
+constexpr u32 Switch1CodeAttributes = 0;
 constexpr u32 NativeNpadRevision = 5;
 constexpr char GamePackagePath[] = "@Sdcard:/kaihen/bin/game/exefs.nsp";
-constexpr const char* GameMainPath = ounce::game::HbloaderFile;
+constexpr char GameMainPath[] = "/kaihen/bin/game/main";
 constexpr char GamePolicyPath[] = "/kaihen/bin/game/main.npdm";
 constexpr char GamePackageFile[] = "/kaihen/bin/game/exefs.nsp";
 /// The first launch tries to capture the game's policy this many times, once
@@ -34,12 +34,6 @@ constexpr u32 CaptureAttempts = 20;
 constexpr u64 CaptureIntervalNs = 1000000000;
 /// How long sampleR waits for each controller to post a new sample.
 constexpr u64 InputSampleIntervalNs = 50000000;
-/// How long an armed Switch 1 launch may have no process once Loader has
-/// closed its code mount.
-constexpr u64 Switch1ProcessTimeoutNs = 5000000000;
-/// How often an armed Switch 1 launch without a process looks for its code
-/// mount in Loader's domain.
-constexpr u64 Switch1RefusalPollNs = 100000000;
 
 /// Switch 2 games and Switch 2 Editions (04 IDs) and Switch 1 games (01).
 bool isApplicationProgram(u64 program_id) {
@@ -174,12 +168,6 @@ Result GameArm::start(Handle filesystem_root, Handle bootstrap_process) {
         return rc;
     }
     R_TRY(initializeInput());
-    const Result stamp_rc = refreshDonorStamp(filesystem_root);
-    donor_stamp_ready_ = R_SUCCEEDED(stamp_rc);
-    trace_.write(GameTracePoint_DonorStamp, stamp_rc);
-    if (R_FAILED(stamp_rc)) {
-        hen::logWrite("hen donor stamp failed rc=0x%x", static_cast<unsigned>(stamp_rc));
-    }
     filesystem_root_ = filesystem_root;
     svcCloseHandle(bootstrap_process);
     started_ = true;
@@ -211,6 +199,31 @@ u64 GameArm::filesystemDomainTable() const {
 
 const ounce::RetainedMemoryConfig& GameArm::memoryChannel() const {
     return memory_config_;
+}
+
+/// Names the Switch 1 game whose code mounts serve nx-hbloader as rtld, or
+/// clears it with zero (codefs_bindings.hpp homebrew_program_id).
+Result GameArm::publishHomebrewProgram(u64 program_id) {
+    if (!layeredfs_binding_table_) {
+        return program_id ? MAKERESULT(Module_Libnx, LibnxError_NotInitialized) : 0;
+    }
+    const u64 address = layeredfs_binding_table_ +
+        offsetof(LayeredFs::CodeFsBindingTable, homebrew_program_id);
+    LayeredFsHeapChannel channel(memory_config_.storage,
+                                 memory_config_.pointer_offset,
+                                 memory_config_.data_offset);
+    R_TRY(channel.begin());
+    Result rc = channel.write(address, &program_id, sizeof(program_id));
+    if (R_SUCCEEDED(rc)) {
+        u64 observed = 0;
+        rc = channel.read(address, &observed, sizeof(observed));
+        if (R_SUCCEEDED(rc) && observed != program_id) rc = UnexpectedState;
+    }
+    const Result restore = channel.restore();
+    if (R_FAILED(rc)) return rc;
+    if (R_FAILED(restore)) return restore;
+    published_homebrew_program_ = program_id;
+    return 0;
 }
 
 Result GameArm::publishCodeFsDonor(u64 object) {
@@ -278,9 +291,6 @@ void GameArm::step() {
     case State::CapturePolicy:
         rc = capturePolicy();
         break;
-    case State::BuildDonor:
-        rc = buildDonor();
-        break;
     case State::WaitExit:
         rc = pollProcessExit();
         break;
@@ -326,6 +336,9 @@ Result GameArm::openPackage() {
     }
 
     trace_.write(GameTracePoint_CycleEntered);
+    // A launch that never made its process must not leave the next launch
+    // of that game running nx-hbloader.
+    if (published_homebrew_program_) R_TRY(publishHomebrewProgram(0));
     status_.phase = HenGamePhase_OpeningPackage;
     status_.result = 0;
     status_.mounts = 0;
@@ -336,9 +349,6 @@ Result GameArm::openPackage() {
     active_title_ = 0;
     active_storage_ = 0;
     capture_pending_ = false;
-    donor_build_pending_ = false;
-    code_closed_tick_ = 0;
-    refusal_next_tick_ = 0;
     gate_failure_step_ = 0;
     step_started_ = false;
     before_step_count_ = 0;
@@ -370,14 +380,15 @@ Result GameArm::waitForInput() {
     }
 
     if (!policy_ready_) {
-        // No native policy is saved yet. The launch is still armed: a Switch 1
-        // title's donor carries its own policy, and a native title is let
-        // through stock at its second code mount so that its live CodeFS can
-        // supply the policy for later launches.
+        // The first R launch stays stock. PM identifies the running title,
+        // then its live CodeFS supplies the signed policy for later launches.
         capture_pending_ = true;
         capture_attempts_ = 0;
         capture_next_tick_ = 0;
-        trace_.write(GameTracePoint_FirstLaunchCapture, 0, 1);
+        trace_.write(GameTracePoint_FirstLaunchCapture);
+        state_ = State::WaitProcess;
+        status_.phase = HenGamePhase_WaitingForProcess;
+        return 0;
     }
     state_ = State::ParkGate;
     status_.phase = HenGamePhase_Parking;
@@ -415,11 +426,14 @@ Result GameArm::inspectGameRequest(const u8 request[ounce::LoaderRequestSize],
     }
     title = arguments.program_id;
     storage = arguments.storage_id;
-    // Switch 1 games go through the donor path. Other content attributes
-    // that HEN cannot replace are released to stock Loader.
-    kind = (arguments.content_attributes == GameAttributes ||
-            ounce::game::isSwitch1Application(arguments.program_id))
-        ? GameRequest::Game : GameRequest::UnsupportedGame;
+    if (arguments.content_attributes == GameAttributes) {
+        kind = GameRequest::Game;
+    } else if ((title >> 56) == 0x01 &&
+               arguments.content_attributes == Switch1CodeAttributes) {
+        kind = GameRequest::Switch1Game;
+    } else {
+        kind = GameRequest::UnsupportedGame;
+    }
     return 0;
 }
 
@@ -551,12 +565,16 @@ Result GameArm::receiveGameMount() {
     if (R_FAILED(rc)) {
         return restoreGate(rc);
     }
-    if (kind == GameRequest::UnsupportedGame && status_.mounts == 0) {
+    if ((kind == GameRequest::UnsupportedGame ||
+         kind == GameRequest::Switch1Game) && status_.mounts == 0) {
         // While the gate is parked, each of Loader's FS requests waits for
-        // this loop. Release it, so that a game R cannot replace starts as
-        // it would without R instead of loading at that pace.
+        // this loop, so release it. A Switch 1 game first has LayeredFS
+        // serve nx-hbloader as its rtld; without LayeredFS, or for any other
+        // game R cannot replace, the game starts as it would without R.
         active_title_ = title;
         active_storage_ = storage;
+        // A failure leaves the game to start normally.
+        if (kind == GameRequest::Switch1Game) publishHomebrewProgram(title);
         return restoreGate(0, State::WaitProcess);
     }
     if (kind != GameRequest::Game) {
@@ -586,57 +604,9 @@ Result GameArm::receiveGameMount() {
     status_.mounts = 2;
     // Opening a game without R never parks Loader. Once R arms a request,
     // the selection stays latched through both CodeFS mounts.
-    // Loader loads every module of a Switch 1 title from its code FS, so the
-    // title needs a donor built from a Switch 1 ExeFS: its own, or else the
-    // shared default donor. A title with neither starts stock.
-    const bool switch1 = ounce::game::isSwitch1Application(active_title_);
-    if (switch1 && !donor_stamp_ready_) {
-        // The start-time sweep failed (an SD error, or a stamp that could not
-        // be read). Retry before any donor is opened; a donor built with a
-        // different hbloader must not be used.
-        const Result stamp_rc = refreshDonorStamp(filesystem_root_);
-        donor_stamp_ready_ = R_SUCCEEDED(stamp_rc);
-        trace_.write(GameTracePoint_DonorStamp, stamp_rc);
-        if (R_FAILED(stamp_rc)) {
-            hen::logWrite("hen donor stamp retry failed rc=0x%x",
-                          static_cast<unsigned>(stamp_rc));
-        }
-    }
-    if (switch1) {
-        // A Switch 1 title never supplies a native policy.
-        capture_pending_ = false;
-    } else if (!policy_ready_) {
-        // The native game package needs the policy this launch is to supply.
-        // No CodeFS exchange is attempted; the title continues stock.
-        trace_.write(GameTracePoint_FirstLaunchCapture, 0, 2);
-        return restoreGate(0, State::WaitProcess);
-    }
-    const ounce::game::Switch1PackagePath switch1_package(active_title_);
-    const char* package_path = switch1 ? switch1_package.text : GamePackagePath;
     package_.emplace(*memory_, filesystem_root_);
-    u32 package_kind = 0;
-    if (switch1 && !donor_stamp_ready_) {
-        // The donor directory could not be verified. Do not open a package
-        // that may embed another hbloader: start stock and build a donor from
-        // this title after it exits.
-        rc = PathNotFound;
-        package_kind = 2;
-    } else {
-        rc = package_->open(package_path, current_mount_);
-        if (switch1 && R_FAILED(rc) && !package_->opened()) {
-            // The title's own package did not open and FS made no object. Try
-            // the shared default; PackageOpened value 2 = the default was
-            // tried, and its Result says whether it opened.
-            package_kind = 2;
-            rc = package_->open(ounce::game::Switch1DefaultPackagePath, current_mount_);
-        }
-    }
-    trace_.write(GameTracePoint_PackageOpened, rc, package_kind);
-    if (package_kind == 2 && R_FAILED(rc) && !package_->opened() && !donor_build_tried_) {
-        // Neither donor opened: once the title runs stock, build the default
-        // from its ExeFS for the next Switch 1 launch.
-        donor_build_pending_ = true;
-    }
+    rc = package_->open(GamePackagePath, current_mount_);
+    trace_.write(GameTracePoint_PackageOpened, rc);
     if (R_FAILED(rc)) {
         // No CodeFS exchange was attempted. Once Loader's original wait is
         // restored, the pending title can continue on its stock CodeFS.
@@ -656,9 +626,7 @@ Result GameArm::waitForProcess() {
     Result rc = active_title_ ? pmdmntGetProcessId(&pid, active_title_)
                               : pmdmntGetApplicationProcessId(&pid);
     if (rc == ProcessNotFound) {
-        return status_.mounts == 2 && ounce::game::isSwitch1Application(active_title_)
-                   ? pollSwitch1Refusal()
-                   : 0;
+        return 0;
     }
     if (R_FAILED(rc) || !pid) {
         return R_FAILED(rc) ? rc : UnexpectedState;
@@ -672,23 +640,15 @@ Result GameArm::waitForProcess() {
         if (R_FAILED(rc)) {
             return rc;
         }
-        if (!allow_bridge_process_ && !ounce::game::isNativeApplication(title) &&
-            !ounce::game::isSwitch1Application(title)) {
+        if (!allow_bridge_process_ && !isApplicationProgram(title)) {
             return UnexpectedState;
         }
         active_title_ = title;
     }
     status_.process_id = pid;
-    if (donor_build_pending_ && ounce::game::isSwitch1Application(active_title_)) {
-        donor_build_pending_ = false;
-        status_.phase = HenGamePhase_WaitingForExit;
-        state_ = State::BuildDonor;
-        return 0;
-    }
-    // Only a native title's CodeFS holds a policy the native game package can
-    // use. A Switch 1 launch cleared capture_pending_ at its second code mount;
-    // one that reaches here with it set (a park or step failure) captures nothing.
-    if (capture_pending_ && ounce::game::isNativeApplication(active_title_)) {
+    // Loader has made the process: its code mounts are done.
+    if (published_homebrew_program_) R_TRY(publishHomebrewProgram(0));
+    if (capture_pending_) {
         state_ = State::CapturePolicy;
         return 0;
     }
@@ -716,16 +676,15 @@ Result GameArm::capturePolicy() {
 
     SignedPolicy policy = {};
     // The live game's CodeFS may reside on a game card, built-in user
-    // storage, or SD. Each is tried: a launch that fell back before its first
-    // code mount (a park or early step failure) has no observed storage ID.
+    // storage, or SD. The first launch remains stock, so its Loader request
+    // does not pass through our mount observer to supply the storage ID.
     const u8 storages[] = {
         NcmStorageId_BuiltInUser,
         NcmStorageId_SdCard,
         NcmStorageId_GameCard,
     };
     for (u8 storage : storages) {
-        rc = readSignedPolicy(loader_root_, active_title_, storage,
-                              ounce::game::NativeCodeAttributes, &policy);
+        rc = readSignedPolicy(loader_root_, active_title_, storage, GameAttributes, &policy);
         if (R_SUCCEEDED(rc)) {
             rc = writeExeFsPackage(filesystem_root_, GameMainPath, GamePackageFile, policy);
             if (R_SUCCEEDED(rc)) {
@@ -750,56 +709,6 @@ Result GameArm::capturePolicy() {
     return 0;
 }
 
-Result GameArm::buildDonor() {
-    // The title must still run: its exit, or another program in its
-    // process, abandons the build before any other step.
-    u64 program_id = 0;
-    Result rc = pmdmntGetProgramId(&program_id, status_.process_id);
-    if (rc == ProcessNotFound || R_FAILED(rc) || program_id != active_title_) {
-        if (donor_build_) donor_build_->abandon();
-        trace_.write(GameTracePoint_DonorBuildFailed, rc,
-                     donor_build_ ? donor_build_->trace() : 0);
-        endDonorBuild();
-        if (rc == ProcessNotFound) return 0;
-        return R_FAILED(rc) ? rc : UnexpectedState;
-    }
-
-    if (!donor_build_) {
-        donor_build_.emplace();
-        rc = donor_build_->begin(loader_root_, filesystem_root_, active_title_,
-                                 active_storage_, GameMainPath);
-        trace_.write(GameTracePoint_DonorBuildStarted, rc,
-                     R_SUCCEEDED(rc) ? donor_build_->count() : donor_build_->trace());
-        // A begin() that fails (32-bit, no hbloader, default.nsp present, SD
-        // create/write) has deleted its part file; it leaves the attempt for a
-        // later title.
-        if (R_FAILED(rc)) {
-            endDonorBuild();
-            return 0;
-        }
-        donor_build_tried_ = true;
-        return 0;
-    }
-
-    bool complete = false;
-    rc = donor_build_->step(complete);
-    if (complete) {
-        trace_.write(GameTracePoint_DonorBuilt, rc, donor_build_->count());
-        endDonorBuild();
-    } else if (R_FAILED(rc)) {
-        trace_.write(GameTracePoint_DonorBuildFailed, rc, donor_build_->trace());
-        endDonorBuild();
-    }
-    return 0;
-}
-
-void GameArm::endDonorBuild() {
-    // Destroying the build closes its files and deletes its part file.
-    donor_build_.reset();
-    status_.phase = HenGamePhase_WaitingForExit;
-    state_ = State::WaitExit;
-}
-
 Result GameArm::pollProcessExit() {
     u64 program_id = 0;
     Result rc = pmdmntGetProgramId(&program_id, status_.process_id);
@@ -810,9 +719,6 @@ Result GameArm::pollProcessExit() {
         return rc;
     }
 
-    // capture_pending_ implies no CodeFS exchange: it is set only without a
-    // policy, a native title then skips the exchange (receiveGameMount), and a
-    // Switch 1 title clears it before its exchange.
     if (!capture_pending_) {
         ounce::DomainEntry entries[ounce::MaxDomainEntries];
         u32 count = 0;
@@ -820,36 +726,6 @@ Result GameArm::pollProcessExit() {
         R_TRY(final_mount.snapshot(entries, count));
         if (containsEntry(entries, count, code_.address)) return 0;
     }
-    R_TRY(endLaunch());
-    return 0;
-}
-
-Result GameArm::pollSwitch1Refusal() {
-    // Loader refuses a Switch 1 title whose package does not fit it (one
-    // without a module Loader requires: rtld, subsdk0 or sdk) after it closes
-    // the code mount, and creates no process. Without this, the launch would
-    // stay armed until the title next ran.
-    // Loader is no longer parked: it loads the title while this runs and
-    // changes its domain under the walk. A snapshot that fails proves
-    // nothing, so it neither ends the launch nor faults game arming.
-    const u64 now = armGetSystemTick();
-    if (refusal_next_tick_ && now < refusal_next_tick_) return 0;
-    refusal_next_tick_ = now + armNsToTicks(Switch1RefusalPollNs);
-    ounce::DomainEntry entries[ounce::MaxDomainEntries];
-    u32 count = 0;
-    GameMount final_mount(*memory_, mount_config_);
-    if (R_FAILED(final_mount.snapshot(entries, count)) ||
-        containsEntry(entries, count, code_.address)) {
-        code_closed_tick_ = 0;
-        return 0;
-    }
-    if (!code_closed_tick_) code_closed_tick_ = now;
-    if (armTicksToNs(now - code_closed_tick_) < Switch1ProcessTimeoutNs) return 0;
-    R_TRY(endLaunch());
-    return 0;
-}
-
-Result GameArm::endLaunch() {
     if (package_) {
         package_->close();
         R_TRY(publishCodeFsDonor(0));

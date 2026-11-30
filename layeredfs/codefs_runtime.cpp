@@ -70,6 +70,14 @@ bool hiddenNatively(const CodeFsMountWorkspace& workspace, const char* path,
 }
 
 bool makeLooseFilePath(CodeFsBinding* slot, const char* name) {
+    // An R launch of a Switch 1 game serves nx-hbloader as its rtld.
+    const char* const rtld = slot->workspace.rtld_path;
+    if (rtld[0] && sameName(name, "rtld")) {
+        size_t length = 0;
+        for (; rtld[length]; length++) slot->open_path[length] = rtld[length];
+        slot->open_path[length] = '\0';
+        return true;
+    }
     size_t used = 0;
     for (; used < CodeFsModPathCapacity - 1 &&
            slot->workspace.loose_path[used]; used++) {
@@ -133,9 +141,16 @@ extern "C" void layeredfsObserveCodeFsMount(
                                             filesystem);
     if (!slot) return;
 
-    const CodeFsMountResult prepared = prepareCodeFsMount(
-        filesystem, layeredfsSdFilesystem, requested_program_id, fileMethods(),
-        directoryMethods(), &slot->workspace);
+    const bool homebrew =
+        __atomic_load_n(&layeredfsCodeFsBindings->homebrew_program_id,
+                        __ATOMIC_ACQUIRE) == requested_program_id;
+    const CodeFsMountResult prepared = homebrew
+        ? prepareCodeFsHomebrewMount(filesystem, layeredfsSdFilesystem,
+                                     requested_program_id, fileMethods(),
+                                     directoryMethods(), &slot->workspace)
+        : prepareCodeFsMount(filesystem, layeredfsSdFilesystem,
+                             requested_program_id, fileMethods(),
+                             directoryMethods(), &slot->workspace);
     publishCodeFsBinding(slot,
         prepared.status == CodeFsMountStatus::Ready &&
         slot->workspace.program_id == requested_program_id);

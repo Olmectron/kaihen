@@ -33,6 +33,9 @@ struct CodeFsMountWorkspace {
     CodeFsViewEntry view[CodeFsMaxFiles];
     CodeFsPatchFile patches[CodeFsMaxPatches];
     char loose_path[CodeFsModPathCapacity];
+    /// For an R launch of a Switch 1 game (prepareCodeFsHomebrewMount): the
+    /// SD file served as the game's rtld. Empty for a mod view.
+    char rtld_path[CodeFsModPathCapacity];
     char package_path[CodeFsModPathCapacity];
     char patch_scan_path[SdTreePathCapacity];
     size_t loose_count;
@@ -67,5 +70,20 @@ CodeFsMountResult prepareCodeFsMount(void* native_filesystem,
                                      const CodeFsFileMethods& file_methods,
                                      const CodeFsDirectoryMethods& directory_methods,
                                      CodeFsMountWorkspace* workspace);
+
+/// nx-hbloader on the SD card, as the release installs it.
+inline constexpr char HomebrewLoaderPath[] = "/kaihen/bin/game/main";
+
+/// Prepares the view of an R launch of a Switch 1 game: the native ExeFS
+/// with nx-hbloader as its rtld, without the game's mods. rtld runs first in
+/// the new process, so the game starts in nx-hbloader, while Loader still
+/// creates the process from the game's own signed main.npdm. A 32-bit game,
+/// which cannot run nx-hbloader, or a missing nx-hbloader leaves the native
+/// CodeFS (NativeOnly), and the game starts normally.
+CodeFsMountResult prepareCodeFsHomebrewMount(
+    void* native_filesystem, void* sd_filesystem,
+    uint64_t requested_program_id, const CodeFsFileMethods& file_methods,
+    const CodeFsDirectoryMethods& directory_methods,
+    CodeFsMountWorkspace* workspace);
 
 } // namespace LayeredFs

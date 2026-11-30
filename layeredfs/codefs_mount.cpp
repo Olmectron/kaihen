@@ -153,7 +153,101 @@ void makePackageSpecs(CodeFsMountWorkspace* workspace) {
     }
 }
 
+void resetWorkspace(CodeFsMountWorkspace* workspace) {
+    workspace->view_count = 0;
+    workspace->loose_count = 0;
+    workspace->package_count = 0;
+    workspace->has_package = false;
+    workspace->patch_count = 0;
+    workspace->native_count = 0;
+    workspace->program_id = 0;
+    workspace->rtld_path[0] = '\0';
+}
+
+/// The size of nx-hbloader on SD, or false when it cannot be opened.
+bool homebrewLoaderSize(void* sd_filesystem, const CodeFsFileMethods& methods,
+                        uint64_t* size) {
+    void* file = nullptr;
+    CodeFsFileOutput output = {&file};
+    if (methods.open(sd_filesystem, &output, HomebrewLoaderPath, 1) || !file)
+        return false;
+    int64_t signed_size = 0;
+    const bool sized = !methods.get_size(file, &signed_size) && signed_size > 0;
+    methods.release(file);
+    *size = static_cast<uint64_t>(signed_size);
+    return sized;
+}
+
 } // namespace
+
+CodeFsMountResult prepareCodeFsHomebrewMount(
+    void* native_filesystem, void* sd_filesystem,
+    uint64_t requested_program_id, const CodeFsFileMethods& file_methods,
+    const CodeFsDirectoryMethods& directory_methods,
+    CodeFsMountWorkspace* workspace) {
+    const CodeFsScanResult no_scan = {CodeFsScanStatus::InvalidInput, 0};
+    if (!native_filesystem || !sd_filesystem || !workspace) {
+        return {CodeFsMountStatus::InvalidInput,
+                CodeFsIdentityStatus::InvalidInput, no_scan,
+                CodeFsViewResult::InvalidInput};
+    }
+    resetWorkspace(workspace);
+
+    const CodeFsIdentityResult identity = readCodeFsIdentity(
+        native_filesystem, file_methods);
+    if (identity.status != CodeFsIdentityStatus::Success) {
+        return {CodeFsMountStatus::NativeOnly, identity.status, no_scan,
+                CodeFsViewResult::InvalidInput};
+    }
+    if (identity.program_id != requested_program_id) {
+        return {CodeFsMountStatus::NativeOnly,
+                CodeFsIdentityStatus::RequestedProgramMismatch, no_scan,
+                CodeFsViewResult::InvalidInput};
+    }
+    uint64_t loader_size = 0;
+    if (!identity.is_64bit ||
+        !homebrewLoaderSize(sd_filesystem, file_methods, &loader_size)) {
+        return {CodeFsMountStatus::NativeOnly, identity.status, no_scan,
+                CodeFsViewResult::InvalidInput};
+    }
+    workspace->program_id = identity.program_id;
+
+    size_t native_count = 0;
+    const CodeFsScanResult native_scan = scanCodeFsDirectory(
+        native_filesystem, "/", directory_methods,
+        &workspace->directory_entry, workspace->native_files,
+        CodeFsMaxFiles, &native_count);
+    if (native_scan.status != CodeFsScanStatus::Success) {
+        return {CodeFsMountStatus::NativeOnly, identity.status, native_scan,
+                CodeFsViewResult::InvalidInput};
+    }
+
+    // One loose file, rtld, opened from rtld_path (codefs_runtime.cpp).
+    workspace->loose_specs[0] = {"rtld", loader_size};
+    size_t position = 0;
+    for (; HomebrewLoaderPath[position]; position++)
+        workspace->rtld_path[position] = HomebrewLoaderPath[position];
+    workspace->rtld_path[position] = '\0';
+    makeSpecs(workspace->native_files, native_count, workspace->native_specs);
+    const CodeFsViewSources sources = {
+        workspace->native_specs, native_count,
+        nullptr, 0, false,
+        workspace->loose_specs, 1,
+        nullptr, 0,
+    };
+    size_t view_count = 0;
+    const CodeFsViewResult view_result = buildCodeFsView(
+        sources, workspace->view, CodeFsMaxFiles, &view_count);
+    if (view_result != CodeFsViewResult::Success) {
+        workspace->rtld_path[0] = '\0';
+        return {CodeFsMountStatus::NativeOnly, identity.status, native_scan,
+                view_result};
+    }
+    workspace->native_count = native_count;
+    workspace->view_count = view_count;
+    return {CodeFsMountStatus::Ready, identity.status, native_scan,
+            view_result};
+}
 
 CodeFsMountResult prepareCodeFsMount(void* native_filesystem,
                                      void* sd_filesystem,
@@ -168,13 +262,7 @@ CodeFsMountResult prepareCodeFsMount(void* native_filesystem,
                 CodeFsViewResult::InvalidInput};
     }
 
-    workspace->view_count = 0;
-    workspace->loose_count = 0;
-    workspace->package_count = 0;
-    workspace->has_package = false;
-    workspace->patch_count = 0;
-    workspace->native_count = 0;
-    workspace->program_id = 0;
+    resetWorkspace(workspace);
     if (!formatLoosePath(workspace->loose_path, requested_program_id) ||
         !formatPackagePath(workspace->loose_path, workspace->package_path)) {
         return {CodeFsMountStatus::NativeOnly,

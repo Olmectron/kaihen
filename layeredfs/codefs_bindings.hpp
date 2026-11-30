@@ -77,6 +77,11 @@ struct CodeFsBindingTable {
     // HEN publishes its package donor object's base address before swapping
     // it into Loader's CodeFS row. FS methods receive its +8 interface.
     uint64_t excluded_donor_object;
+    // HEN sets this to a Switch 1 game's program ID before it releases
+    // Loader for an R launch of that game, and clears it once the game's
+    // process exists. That game's code mounts serve nx-hbloader as its rtld
+    // (prepareCodeFsHomebrewMount).
+    uint64_t homebrew_program_id;
     CodeFsBinding slots[CodeFsBindingCapacity];
     CodeFsDirectoryBinding directories[CodeFsDirectoryCapacity];
     CodeFsFileBinding files[CodeFsFileCapacity];
