@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# (nx2 fork) The stand-in module, build/subsdk: an NSO that a tool adds to a
+# game's ExeFS as one more subsdk. See source/standin.c and README.md.
+DEVKITPRO ?= /opt/devkitpro
+LIBOUNCE ?= $(DEVKITPRO)/libounce
+PYTHON ?= python3
+include $(LIBOUNCE)/switch2_cpu.mk
+PREFIX := $(DEVKITPRO)/devkitA64/bin/aarch64-none-elf-
+OUT := build
+ARCH := $(SWITCH2_CPU) -mtp=soft -fPIC
+CFLAGS := $(ARCH) -std=gnu11 -O2 -Wall -Wextra -Werror -fvisibility=hidden \
+    -ffunction-sections -fno-stack-protector -ffreestanding -MMD -MP \
+    -D__SWITCH__ -D__SWITCH2__ -I$(LIBOUNCE)/include -I../libkaihen/include
+
+all: $(OUT)/subsdk
+
+$(OUT):
+	mkdir -p $@
+
+$(OUT)/%.o: source/%.c | $(OUT)
+	$(PREFIX)gcc $(CFLAGS) -c $< -o $@
+
+$(OUT)/%.o: source/%.s | $(OUT)
+	$(PREFIX)gcc $(ARCH) -c $< -o $@
+
+$(OUT)/standin.elf: $(OUT)/crt0.o $(OUT)/hooks.o $(OUT)/standin.o standin.ld
+	$(PREFIX)gcc $(ARCH) -nostartfiles -shared -Wl,-T,standin.ld -Wl,--gc-sections \
+	    -Wl,-z,text -Wl,--build-id=sha1 -Wl,--hash-style=sysv -Wl,-init=standinInit \
+	    -Wl,-Bsymbolic -Wl,--exclude-libs=ALL \
+	    $(OUT)/crt0.o $(OUT)/hooks.o $(OUT)/standin.o -L$(LIBOUNCE)/lib -lounce_core -lc -lgcc -o $@
+
+# The data segment is stored uncompressed, so that the tool that installs
+# the module can write the game's service list into it (standinAllowed).
+$(OUT)/subsdk: $(OUT)/standin.elf
+	$(DEVKITPRO)/tools/bin/elf2nso $< $@.lz4
+	$(PYTHON) nso_plain.py $@.lz4 $@
+
+clean:
+	rm -rf $(OUT)
+
+-include $(OUT)/*.d
+
+.PHONY: all clean

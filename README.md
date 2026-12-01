@@ -34,6 +34,11 @@ Each key is optional; without `dir` lines the loose files still come from
 last game had an `nx2.ini`, and when some of its lines weren't understood.
 The ExeFS still comes from the title's `exefs/` folder.
 
+`standin/` builds a module that tools add to such a game's `exefs/`: when the
+console refuses the game a service, it hands the game a session of its own
+that answers with nothing instead of letting the game end. See
+[`standin/README.md`](standin/README.md).
+
 Stock 20261201 already has what the earlier fork added for this
 (`romfs.replace` for a whole RomFS image; a loose `main.npdm` with the
 game's ACID and ACI0 for its header fields, such as the system resource size
