@@ -464,8 +464,101 @@ static void install(void) {
     serviceClose(&ro);
 }
 
+#ifdef STANDIN_SDPROBE
+// ---- a test build: does a game's module reach the SD card through HEN? ------
+// (make SDPROBE=1.) A game's description has no SD card permission, but RO
+// gives a module a HEN session (kaihenOpenHomebrewSession on an attached
+// ldr:ro session), and HEN a clone of its file system root, with full access
+// (henGetFilesystemRoot). This asks for each in turn and opens the SD card
+// with it (fsp-srv OpenSdCardFileSystem, 18). What each step answered is
+// written to sdmc:/nx2/standin-sd-probe.txt, which is the proof it got
+// there: saves and add-on content could then be served from the card
+// (SAVES.md, ADDONS.md). When the card isn't reached nothing can be written,
+// so the game's start is held 6 seconds times the number of the step that
+// failed (1 ldr:ro, 2 attach, 3 HEN session, 4 file system root, 5 SD card,
+// 6 the file), to be told by the clock. Nothing else is touched.
+static char probe_text[1024];
+static u32 probe_used;
+static void probeSay(const char* s) {
+    for (; *s && probe_used < sizeof probe_text - 1; s++) probe_text[probe_used++] = *s;
+}
+static void probeHex(const char* what, u32 v) {
+    probeSay(what);
+    probeSay("0x");
+    for (int shift = 28; shift >= 0; shift -= 4) {
+        const char digit[2] = {"0123456789abcdef"[(v >> shift) & 15], 0};
+        probeSay(digit);
+    }
+    probeSay("\n");
+}
+static void sdProbe(void) {
+    u32 step = 0;
+    Service ro = {0}, hen = {0}, root = {0}, sd = {0}, file = {0};
+    Result rc = openRo(&ro);
+    probeSay("standin SD probe: a game's module reaching the SD card through HEN\n");
+    probeHex("ldr:ro through the SDK's sm: ", rc);
+    if (R_FAILED(rc)) goto held;
+    step = 1;
+    rc = kaihenAttachProcess(&ro);
+    probeHex("ldr:ro AttachProcess: ", rc);
+    if (R_FAILED(rc)) {
+        serviceClose(&ro);
+        goto held;
+    }
+    step = 2;
+    rc = kaihenOpenHomebrewSession(&ro, &hen);
+    probeHex("ldr:ro GetHomebrewSession (a HEN session): ", rc);
+    serviceClose(&ro);
+    if (R_FAILED(rc)) goto held;
+    step = 3;
+    Handle root_handle = INVALID_HANDLE;
+    rc = henGetFilesystemRoot(&hen, &root_handle);
+    probeHex("HEN GetFilesystemRoot: ", rc);
+    serviceClose(&hen);
+    if (R_FAILED(rc)) goto held;
+    serviceCreate(&root, root_handle);
+    step = 4;
+    rc = serviceDispatch(&root, 18, .out_num_objects = 1, .out_objects = &sd);
+    probeHex("fsp-srv OpenSdCardFileSystem: ", rc);
+    serviceClose(&root);
+    if (R_FAILED(rc)) goto held;
+    step = 5;
+    probeSay("the SD card is open from inside the game: saves and add-on content can be served from it\n");
+    static char path[0x301] = "/nx2/standin-sd-probe.txt";
+    const struct {
+        u32 option;
+        u64 size;
+    } make = {0, 0};
+    serviceDispatch(&sd, 1, .buffer_attrs = {SfBufferAttr_HipcPointer | SfBufferAttr_In},
+                    .buffers = {{path, sizeof path}});  // DeleteFile (an earlier report)
+    serviceDispatchIn(&sd, 0, make, .buffer_attrs = {SfBufferAttr_HipcPointer | SfBufferAttr_In},
+                      .buffers = {{path, sizeof path}});  // CreateFile
+    const u32 mode = FsOpenMode_Write | FsOpenMode_Append;
+    rc = serviceDispatchIn(&sd, 8, mode, .buffer_attrs = {SfBufferAttr_HipcPointer | SfBufferAttr_In},
+                           .buffers = {{path, sizeof path}}, .out_num_objects = 1, .out_objects = &file);  // OpenFile
+    if (R_SUCCEEDED(rc)) {
+        const struct {
+            u32 option;
+            u32 pad;
+            s64 offset;
+            u64 size;
+        } write = {FsWriteOption_Flush, 0, 0, probe_used};
+        rc = serviceDispatchIn(&file, 1, write, .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_In},
+                               .buffers = {{probe_text, probe_used}});  // Write
+        serviceClose(&file);
+        if (R_SUCCEEDED(rc)) step = 6;
+    }
+    serviceClose(&sd);
+held:
+    if (step < 6) svcSleepThread(6000000000ull * (step + 1));
+}
+#endif
+
 /// rtld runs this (DT_INIT) after it relocated the game's modules, before the
 /// game's main.
 __attribute__((visibility("hidden"))) void standinInit(void) {
     install();
+#ifdef STANDIN_SDPROBE
+    sdProbe();
+#endif
 }

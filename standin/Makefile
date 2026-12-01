@@ -6,11 +6,19 @@ LIBOUNCE ?= $(DEVKITPRO)/libounce
 PYTHON ?= python3
 include $(LIBOUNCE)/switch2_cpu.mk
 PREFIX := $(DEVKITPRO)/devkitA64/bin/aarch64-none-elf-
+# make SDPROBE=1: the test build that also tries the SD card through HEN at
+# the game's start (source/standin.c, STANDIN_SDPROBE), in build-sdprobe/.
+ifeq ($(SDPROBE),1)
+OUT := build-sdprobe
+PROBE := -DSTANDIN_SDPROBE
+else
 OUT := build
+PROBE :=
+endif
 ARCH := $(SWITCH2_CPU) -mtp=soft -fPIC
 CFLAGS := $(ARCH) -std=gnu11 -O2 -Wall -Wextra -Werror -fvisibility=hidden \
     -ffunction-sections -fno-stack-protector -ffreestanding -MMD -MP \
-    -D__SWITCH__ -D__SWITCH2__ -I$(LIBOUNCE)/include -I../libkaihen/include
+    -D__SWITCH__ -D__SWITCH2__ $(PROBE) -I$(LIBOUNCE)/include -I../libkaihen/include
 
 all: $(OUT)/subsdk
 
@@ -36,7 +44,7 @@ $(OUT)/subsdk: $(OUT)/standin.elf
 	$(PYTHON) nso_plain.py $@.lz4 $@
 
 clean:
-	rm -rf $(OUT)
+	rm -rf build build-sdprobe
 
 -include $(OUT)/*.d
 
