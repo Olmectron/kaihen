@@ -7,6 +7,7 @@
 #include "layeredfs_heap_channel.hpp"
 #include "layeredfs_heap_layout.hpp"
 #include "layeredfs_snapshot.hpp"
+#include "nx2_paths.hpp"
 #include "../../layeredfs/resident_package.hpp"
 
 using namespace LayeredFsHeapLayout;
@@ -114,6 +115,9 @@ bool LayeredFsInstallation::romfsImageReplaces(u64 program_id) {
     char path[LayeredFs::SdTreePathCapacity] = {};
     FsDirEntryType type = FsDirEntryType_Dir;
     if (!forwarding_active_ || !serviceIsActive(&sd_.s)) return false;
+    // (nx2 fork) nx2.ini's replace = 1
+    const Nx2Paths::Config* config = Nx2Paths::forTitle(program_id);
+    if (config && config->replace) return true;
     if (formatLayeredFsRomfsReplacePath(program_id, path) &&
         R_SUCCEEDED(fsFsGetEntryType(&sd_, path, &type)) &&
         type == FsDirEntryType_File)

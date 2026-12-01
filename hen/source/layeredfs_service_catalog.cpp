@@ -4,6 +4,7 @@
 #include <new>
 
 #include "layeredfs_service_catalog.hpp"
+#include "nx2_paths.hpp"
 #include "../../layeredfs/storage_bindings.hpp"
 
 namespace {
@@ -103,6 +104,19 @@ bool recordFile(void* opaque, const char*, const char* relative_path,
     return static_cast<LayeredFsLooseCatalog*>(opaque)->add(relative_path, size);
 }
 
+/// (nx2 fork) A file of one of nx2.ini's loose folders: its source offset is
+/// the folder's index.
+struct RootRecord {
+    LayeredFsLooseCatalog* catalog;
+    u64 root;
+};
+
+bool recordRootFile(void* opaque, const char*, const char* relative_path,
+                    u64 size) {
+    auto* record = static_cast<RootRecord*>(opaque);
+    return record->catalog->add(relative_path, size, record->root);
+}
+
 struct ScanScratch {
     LayeredFs::CodeFsDirectoryEntry entry;
     char path[LayeredFs::SdTreePathCapacity];
@@ -157,6 +171,9 @@ LayeredFs::SdTreeScanResult scanLayeredFsLooseFiles(
     char root[LayeredFs::SdTreePathCapacity] = {};
     if (!formatRootPath(program_id, root))
         return {LayeredFs::SdTreeScanStatus::InvalidInput, 0, 0, 0};
+    // (nx2 fork) the title's nx2.ini, read here since the scan comes first
+    Nx2Paths::load(sd, program_id);
+    const Nx2Paths::Config* config = Nx2Paths::forTitle(program_id);
     auto* scratch = new (std::nothrow) ScanScratch;
     if (!scratch)
         return {LayeredFs::SdTreeScanStatus::EntryLimitReached,
@@ -165,6 +182,28 @@ LayeredFs::SdTreeScanResult scanLayeredFsLooseFiles(
     const LayeredFs::CodeFsDirectoryMethods methods = {
         openDirectory, readDirectory, closeDirectory,
     };
+    if (config && config->dir_count) {
+        // (nx2 fork) nx2.ini's loose folders instead of romfs/, in order; a
+        // folder that isn't there is skipped.
+        LayeredFs::SdTreeScanResult result = {
+            LayeredFs::SdTreeScanStatus::Success, 0, 0, 0};
+        for (size_t index = 0; index < config->dir_count; index++) {
+            RootRecord record = {catalog, index};
+            result = LayeredFs::scanSdTree(
+                sd, config->dirs[index], methods, &scratch->entry,
+                scratch->path, SIZE_MAX, recordRootFile, &record);
+            if (result.status == LayeredFs::SdTreeScanStatus::OpenFailed &&
+                result.fs_result == PathNotFound) {
+                result = {LayeredFs::SdTreeScanStatus::Success, 0, 0, 0};
+                continue;
+            }
+            if (result.status != LayeredFs::SdTreeScanStatus::Success) break;
+        }
+        delete scratch;
+        if (result.status != LayeredFs::SdTreeScanStatus::Success)
+            catalog->clear();
+        return result;
+    }
     // No entry limit: the catalog grows until HEN runs out of memory.
     LayeredFs::SdTreeScanResult result = LayeredFs::scanSdTree(
         sd, root, methods, &scratch->entry, scratch->path, SIZE_MAX,
@@ -200,8 +239,20 @@ bool formatBesideRoot(u64 program_id, const char (&suffix)[SuffixSize],
 
 } // namespace
 
+/// (nx2 fork) Copies a path nx2.ini gave.
+bool copyConfigPath(const char* path,
+                    char (&output)[LayeredFs::SdTreePathCapacity]) {
+    const size_t length = std::strlen(path);
+    if (length >= sizeof(output)) return false;
+    std::memcpy(output, path, length + 1);
+    return true;
+}
+
 bool formatLayeredFsRomfsImagePath(
     u64 program_id, char (&output)[LayeredFs::SdTreePathCapacity]) {
+    const Nx2Paths::Config* config = Nx2Paths::forTitle(program_id);
+    if (config && config->image[0])
+        return copyConfigPath(config->image, output);
     return formatBesideRoot(program_id, ".bin", output);
 }
 
@@ -217,5 +268,15 @@ bool formatLayeredFsRomfsWholePath(
 
 bool formatLayeredFsRomfsLayerPath(
     u64 program_id, char (&output)[LayeredFs::SdTreePathCapacity]) {
+    const Nx2Paths::Config* config = Nx2Paths::forTitle(program_id);
+    if (config && config->layer[0])
+        return copyConfigPath(config->layer, output);
     return formatBesideRoot(program_id, ".layer.bin", output);
+}
+
+const char* layeredFsLooseRoot(u64 program_id, u64 source_offset) {
+    const Nx2Paths::Config* config = Nx2Paths::forTitle(program_id);
+    if (!config || !config->dir_count) return nullptr;
+    return source_offset < config->dir_count ? config->dirs[source_offset]
+                                             : nullptr;
 }

@@ -80,3 +80,8 @@ bool formatLayeredFsRomfsWholePath(
 /// an image).
 bool formatLayeredFsRomfsLayerPath(
     u64 program_id, char (&output)[LayeredFs::SdTreePathCapacity]);
+
+/// (nx2 fork) The folder a loose file of the catalog was read from: with an
+/// nx2.ini that names loose folders, the one of the file's source offset;
+/// otherwise null, and the file is under formatLayeredFsRomfsRoot.
+const char* layeredFsLooseRoot(u64 program_id, u64 source_offset);
