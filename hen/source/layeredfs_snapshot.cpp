@@ -45,9 +45,9 @@ Result readFile(void* source, u64 offset, void* output, size_t size) {
 class ImageSource {
   public:
     ImageSource(LayeredFsInstallation& installation, u64 program_id,
-                const LayeredFs::RomfsImageLayout& layout)
+                const LayeredFs::RomfsImageLayout& layout, bool layer = false)
         : installation_(installation), program_id_(program_id),
-          layout_(layout) {}
+          layout_(layout), layer_(layer) {}
     ~ImageSource() { close(); }
     ImageSource(const ImageSource&) = delete;
     ImageSource& operator=(const ImageSource&) = delete;
@@ -68,8 +68,12 @@ class ImageSource {
         auto* self = static_cast<ImageSource*>(context);
         if (!self->open_ || self->open_part_ != part) {
             self->close();
-            self->last_result_ = self->installation_.openRomfsImagePart(
-                self->program_id_, self->layout_, part, &self->file_);
+            // (nx2 fork) the second image, romfs.layer.bin: one file
+            self->last_result_ = self->layer_
+                ? self->installation_.openRomfsLayer(self->program_id_,
+                                                     &self->file_)
+                : self->installation_.openRomfsImagePart(
+                      self->program_id_, self->layout_, part, &self->file_);
             if (R_FAILED(self->last_result_)) return 1;
             self->open_ = true;
             self->open_part_ = part;
@@ -86,6 +90,7 @@ class ImageSource {
     LayeredFsInstallation& installation_;
     u64 program_id_;
     const LayeredFs::RomfsImageLayout& layout_;
+    bool layer_ = false;
     FsFile file_ = {};
     bool open_ = false;
     size_t open_part_ = 0;
@@ -219,6 +224,10 @@ struct ModSources {
     /// The image's file, or its folder when it is in parts. Empty when the
     /// title has no image.
     char image_path[LayeredFs::SdTreePathCapacity] = {};
+    /// (nx2 fork) With an image that replaces the game's RomFS and a
+    /// romfs.layer.bin, image above lists the layer's files, read from this
+    /// path; empty otherwise.
+    char layer_path[LayeredFs::SdTreePathCapacity] = {};
 
     u64 imageSource() const { return loose.count() + 1; }
 };
@@ -232,11 +241,11 @@ bool addImageFile(void* context, const char* path, u64 data_offset,
 /// Lists the files of the title's romfs.bin into image.
 Result listRomfsImage(LayeredFsInstallation& installation, u64 program_id,
                       const LayeredFs::RomfsImageLayout& layout,
-                      LayeredFsLooseCatalog& image) {
+                      LayeredFsLooseCatalog& image, bool layer = false) {
     LayeredFs::RomfsListResult listed = {};
     Result read_result = 0;
     {
-        ImageSource source(installation, program_id, layout);
+        ImageSource source(installation, program_id, layout, layer);
         CachedReader reader(&source, ImageSource::read, layout.size);
         const RomfsReader romfs = reader.romfs();
         listed = LayeredFs::listRomfsFiles(romfs, addImageFile, &image);
@@ -330,6 +339,13 @@ Result nameRangeFiles(LayeredFsInstallation& installation, u64 program_id,
             range.directory = snapshot.cache_path;
             range.file_offset = static_cast<u64>(range.bytes - memory);
             range.bytes = nullptr;
+        } else if (range.file_object == sources.imageSource() &&
+                   sources.layer_path[0]) {
+            // (nx2 fork) a file of romfs.layer.bin: file_offset is already
+            // its data offset in the layer, which is one file
+            range.directory = sources.layer_path;
+            range.name = nullptr;
+            range.file_object = 0;
         } else if (range.file_object == sources.imageSource()) {
             // file_offset is already the file's data offset in the image.
         } else if (range.file_object) {
@@ -454,6 +470,25 @@ Result buildLayeredFsSnapshot(LayeredFsInstallation& installation,
     if (R_SUCCEEDED(result) && image_layout && !replaces)
         result = listRomfsImage(installation, program_id, *image_layout,
                                 image);
+    // (nx2 fork) romfs.layer.bin over a romfs.bin that replaces the game's
+    // RomFS: its files go in as the image's would, under the loose files.
+    // A layer whose header doesn't fit its size, or that can't be listed,
+    // is left out and the view is made without it.
+    LayeredFs::RomfsImageLayout layer_layout = {};
+    if (R_SUCCEEDED(result) && replaces &&
+        installation.describeRomfsLayer(program_id, &layer_layout) &&
+        formatLayeredFsRomfsLayerPath(program_id, sources.layer_path)) {
+        ImageSource source(installation, program_id, layer_layout, true);
+        u8 header[LayeredFs::RomfsHeaderSize] = {};
+        const bool fits =
+            R_SUCCEEDED(ImageSource::read(&source, 0, header, sizeof(header))) &&
+            LayeredFs::romfsHeaderFits(header, layer_layout.size);
+        if (!fits || R_FAILED(listRomfsImage(installation, program_id,
+                                             layer_layout, image, true))) {
+            sources.layer_path[0] = 0;
+            image.clear();
+        }
+    }
 
     // The composer carries each input's source identifier; the ranges name
     // the file by path afterwards.

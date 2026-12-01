@@ -113,10 +113,40 @@ Result LayeredFsInstallation::openRomfsImagePart(
 bool LayeredFsInstallation::romfsImageReplaces(u64 program_id) {
     char path[LayeredFs::SdTreePathCapacity] = {};
     FsDirEntryType type = FsDirEntryType_Dir;
-    return forwarding_active_ && serviceIsActive(&sd_.s) &&
-           formatLayeredFsRomfsReplacePath(program_id, path) &&
+    if (!forwarding_active_ || !serviceIsActive(&sd_.s)) return false;
+    if (formatLayeredFsRomfsReplacePath(program_id, path) &&
+        R_SUCCEEDED(fsFsGetEntryType(&sd_, path, &type)) &&
+        type == FsDirEntryType_File)
+        return true;
+    // (nx2 fork) the earlier fork's romfs.whole means the same
+    type = FsDirEntryType_Dir;
+    return formatLayeredFsRomfsWholePath(program_id, path) &&
            R_SUCCEEDED(fsFsGetEntryType(&sd_, path, &type)) &&
            type == FsDirEntryType_File;
+}
+
+bool LayeredFsInstallation::describeRomfsLayer(
+    u64 program_id, LayeredFs::RomfsImageLayout* layout) {
+    char path[LayeredFs::SdTreePathCapacity] = {};
+    FsFile file = {};
+    if (!layout || !forwarding_active_ || !serviceIsActive(&sd_.s) ||
+        !formatLayeredFsRomfsLayerPath(program_id, path) ||
+        R_FAILED(fsFsOpenFile(&sd_, path, FsOpenMode_Read, &file)))
+        return false;
+    s64 size = 0;
+    const Result result = fsFileGetSize(&file, &size);
+    fsFileClose(&file);
+    *layout = {};
+    return R_SUCCEEDED(result) && size > 0 &&
+           LayeredFs::setRomfsImageFile(layout, static_cast<u64>(size));
+}
+
+Result LayeredFsInstallation::openRomfsLayer(u64 program_id, FsFile* file) {
+    char path[LayeredFs::SdTreePathCapacity] = {};
+    if (!forwarding_active_ || !serviceIsActive(&sd_.s) || !file ||
+        !formatLayeredFsRomfsLayerPath(program_id, path))
+        return InvalidState;
+    return fsFsOpenFile(&sd_, path, FsOpenMode_Read, file);
 }
 
 Result LayeredFsInstallation::writeMetadataCache(const char* sd_path,

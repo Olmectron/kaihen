@@ -102,8 +102,15 @@ class LayeredFsInstallation {
                               const LayeredFs::RomfsImageLayout& layout,
                               size_t part, FsFile* file);
     /// True when the title's folder has the file that makes its RomFS image
-    /// replace the game's RomFS (formatLayeredFsRomfsReplacePath).
+    /// replace the game's RomFS (formatLayeredFsRomfsReplacePath), or the
+    /// earlier fork's romfs.whole (nx2 fork).
     bool romfsImageReplaces(u64 program_id);
+    /// (nx2 fork) The size of the title's romfs.layer.bin, one file, in
+    /// layout; false when it has none.
+    bool describeRomfsLayer(u64 program_id,
+                            LayeredFs::RomfsImageLayout* layout);
+    /// (nx2 fork) Opens the title's romfs.layer.bin for reading.
+    Result openRomfsLayer(u64 program_id, FsFile* file);
     /// Writes a view's metadata cache file (LayeredFsMetadataCacheDirectory).
     Result writeMetadataCache(const char* sd_path, const u8* bytes,
                               size_t size);
