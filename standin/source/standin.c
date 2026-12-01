@@ -543,7 +543,7 @@ static void sdProbe(void) {
             s64 offset;
             u64 size;
         } write = {FsWriteOption_Flush, 0, 0, probe_used};
-        rc = serviceDispatchIn(&file, 1, write, .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_In},
+        rc = serviceDispatchIn(&file, 1, write, .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_In | SfBufferAttr_HipcMapTransferAllowsNonSecure},
                                .buffers = {{probe_text, probe_used}});  // Write
         serviceClose(&file);
         if (R_SUCCEEDED(rc)) step = 6;
