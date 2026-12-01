@@ -316,21 +316,372 @@ static u32 sendReal(u8* m, u64 size, u32 h, int user_buffer) {
     return rc;
 }
 
+// ---- the game's saves on the SD card ---------------------------------------
+// A game run in another title's place saves into that title's saves, which a
+// tool then has to swap with the game's own at every start. With a folder
+// written here by the tool that installs the module (standinSaves.dir, an SD
+// path: the game's slot of saves, one folder per user in it), the game's own
+// account saves are served from that folder instead, and the title's saves
+// are never touched.
+//
+// The SD card is opened at start through HEN (a game's description has no SD
+// permission; RO gives an attached module a HEN session, and HEN a clone of
+// its file system root). Then a request to open the account save of a user
+// (fsp-srv OpenSaveDataFileSystem, 51, or its read-only form, 53) is answered
+// here with a file system of the module's own. What the game asks of it is
+// sent on to the SD card's file system with "<dir>/<user id>" put before each
+// path; the files and directories the card hands back are the card's own, so
+// reads and writes go straight to it. Whether the SDK speaks to fsp-srv as a
+// domain (objects are numbers in one session) or not (objects are sessions) is
+// told from each request, and both are served.
+//
+// Other save data (device, cache, BCAT, temporary, another program's) and
+// everything else go to fsp-srv as before. The tool no longer swaps the
+// saves when it sets a folder, so the module must not let the game reach the
+// title's own: when a folder is set and the SDK's calls couldn't be patched,
+// the game is ended as it starts (standinInit); when the card can't be
+// opened, the account save is answered "not there".
+__attribute__((used, visibility("hidden"))) volatile struct {
+    char magic[16];
+    char dir[0x200];
+    u64 title;  // the game's own id, for a save asked by id (0: not told)
+} standinSaves = {"NX2STANDIN-SAV1", {0}, 0};
+
+#define SAVE_HANDLE(h) (((u32)(h) & 0xF0000000u) == 0x50000000u)
+#define SAVE_OBJECT(id) (((u32)(id) & 0xFFFF0000u) == 0x4E580000u)
+#define SAVE_SLOTS 192
+#define SAVE_USERS 8
+#define SAVE_NONE 0x7D402u  // 2002-1002, the file system's "not there"
+#define SFCI 0x49434653u
+#define SFCO 0x4F434653u
+enum { SaveFree, SaveFs, SaveObject };
+static struct {
+    u8 kind;
+    u8 user;
+    Handle real;  // SaveObject: the card's file or directory
+} save_slots[SAVE_SLOTS];
+static struct {
+    u64 lo, hi;
+    u8 ready;            // its folder is on the card
+    char prefix[0x230];  // "<dir>/<user id>"
+} save_users[SAVE_USERS];
+static u32 save_user_count;
+static Handle save_sd;  // the SD card's file system
+static int save_state;  // 0: no folder set; 1: served; 2: a folder set, and the card not reached
+static u8 save_lock;
+
+static void saveTake(void) {
+    // (a moment's sleep after a few tries: a yield alone never lets a thread of lower priority on the same core go on)
+    for (u32 tries = 0; __atomic_test_and_set(&save_lock, __ATOMIC_ACQUIRE); tries++) svcSleepThread(tries < 4 ? 0 : 100000);
+}
+static void saveGive(void) { __atomic_clear(&save_lock, __ATOMIC_RELEASE); }
+static u64 rd64(const u8* p) { return (u64)rd32(p) | (u64)rd32(p + 4) << 32; }
+
+/// A directory made on the card; its result (there already: 2002-0002). Uses
+/// the thread's message buffer: only called when the game's request in it has
+/// been read.
+__attribute__((noinline)) static Result saveMkdir(const char* path) {
+    char p[0x301];
+    u32 n = 0;
+    for (; path[n] && n < sizeof p - 1; n++) p[n] = path[n];
+    for (u32 k = n; k < sizeof p; k++) p[k] = 0;
+    Service sd;
+    serviceCreate(&sd, save_sd);
+    return serviceDispatch(&sd, 2, .buffer_attrs = {SfBufferAttr_HipcPointer | SfBufferAttr_In}, .buffers = {{p, sizeof p}});
+}
+
+/// The user's folder: its place in save_users, or -1. Made on the card; a
+/// folder that can't be made isn't served (and is tried again when asked).
+static int saveUser(u64 lo, u64 hi) {
+    saveTake();
+    int at = -1;
+    for (u32 k = 0; k < save_user_count; k++)
+        if (save_users[k].lo == lo && save_users[k].hi == hi) at = (int)k;
+    if (at < 0 && save_user_count < SAVE_USERS) {
+        at = (int)save_user_count++;
+        char* p = save_users[at].prefix;
+        u32 n = 0;
+        for (; standinSaves.dir[n] && n < sizeof standinSaves.dir - 1; n++) p[n] = standinSaves.dir[n];
+        p[n++] = '/';
+        for (int half = 0; half < 2; half++)
+            for (int shift = 60; shift >= 0; shift -= 4) p[n++] = "0123456789abcdef"[((half ? lo : hi) >> shift) & 15];
+        p[n] = 0;
+        save_users[at].lo = lo, save_users[at].hi = hi, save_users[at].ready = 0;
+    }
+    const int ready = at >= 0 && save_users[at].ready;
+    saveGive();
+    if (at < 0) return -1;
+    if (!ready) {
+        const Result rc = saveMkdir(save_users[at].prefix);
+        if (R_FAILED(rc) && rc != 0x402) return -1;
+        save_users[at].ready = 1;
+    }
+    return at;
+}
+
+static int saveSlot(u8 kind, u8 user, Handle real) {
+    saveTake();
+    int at = -1;
+    for (int k = 0; k < SAVE_SLOTS && at < 0; k++)
+        if (save_slots[k].kind == SaveFree) at = k;
+    if (at >= 0) save_slots[at].kind = kind, save_slots[at].user = user, save_slots[at].real = real;
+    saveGive();
+    return at;
+}
+
+/// The data of a request: where it starts (16-aligned from the message).
+static u8* saveData(u8* m, const HipcParsedRequest* req) {
+    const u8* d = (const u8*)req->data.data_words;
+    return m + (((u64)(d - m) + 15) & ~15ull);
+}
+
+/// The paths of a request to the save's file system (its pointer buffers),
+/// given the user's folder before them. At most two (a rename's). 0 when one
+/// doesn't fit: the request is then not sent on (cut short, it would name
+/// another file).
+static int savePaths(HipcParsedRequest* req, const char* prefix, char (*paths)[0x301]) {
+    const u32 count = req->meta.num_send_statics < 2 ? req->meta.num_send_statics : 2;
+    for (u32 k = 0; k < count; k++) {
+        HipcStaticDescriptor* desc = &req->data.send_statics[k];
+        const char* said = hipcGetStaticAddress(desc);
+        const u64 size = hipcGetStaticSize(desc);
+        char* p = paths[k];
+        u32 n = 0;
+        for (; prefix[n] && n < 0x300; n++) p[n] = prefix[n];
+        // (the save's root, "/", is the user's folder itself)
+        const int root = said && size >= 2 && said[0] == '/' && !said[1];
+        for (u64 j = 0; said && !root && j < size && said[j]; j++) {
+            if (n >= 0x300) return 0;
+            p[n++] = said[j];
+        }
+        for (u32 j = n; j < 0x301; j++) p[j] = 0;
+        *desc = hipcMakeSendStatic(p, 0x301, (u8)desc->index);
+    }
+    return 1;
+}
+
+/// An answer with no domain: a result, and a session when there is one.
+static void saveAnswerPlain(u8* m, u32 result, u32 session) {
+    zero(m, 0x100);
+    if (session) {
+        put32(m + 4, 0x80000000u | 8), put32(m + 8, 1u << 5), put32(m + 12, session);
+    } else {
+        put32(m + 4, 6);
+    }
+    put32(m + 16, SFCO), put32(m + 24, result);
+}
+/// An answer in a domain: a result, what it carries, and an object's number
+/// when there is one (right after the answer's header).
+static void saveAnswerDomain(u8* m, u32 result, const u8* raw, u32 raw_size, u32 object) {
+    zero(m, 0x100);
+    if (raw_size > 0xD0) raw_size = 0xD0;
+    put32(m + 16, object ? 1 : 0);
+    put32(m + 32, SFCO), put32(m + 40, result);
+    for (u32 k = 0; k < raw_size && !object; k++) m[48 + k] = raw[k];
+    if (object) put32(m + 48, object);
+    put32(m + 4, (8 + 16 + 16 + (object ? 4 : raw_size) + 3) / 4);
+}
+
+/// Whether what follows a request's header opens the account save of a user:
+/// the space (1, the user's), then the save's attribute: the program at 0 (the
+/// game itself: none, or its own id), the user at 8, its kind at 0x20 (1, an
+/// account's), its rank and index at 0x21 and 0x22 (none).
+static int saveAsked(const u8* raw, u64* lo, u64* hi) {
+    const u8* attr = raw + 8;
+    const u64 program = rd64(attr);
+    *lo = rd64(attr + 8), *hi = rd64(attr + 16);
+    return raw[0] == 1 && attr[0x20] == 1 && !attr[0x21] && !attr[0x22] && !attr[0x23] && (*lo | *hi) &&
+           (!program || !standinSaves.title || program == standinSaves.title);
+}
+
+static u32 saveSend(u8* m, u64 size, Handle to, int user_buffer) {
+    return user_buffer ? svcSendSyncRequestWithUserBuffer(m, size, to) : svcSendSyncRequest(to);
+}
+
+/// A request to one of the module's objects in the game's fsp-srv domain,
+/// sent to the card's own object without the domain's header, and its answer
+/// made a domain's again.
+__attribute__((noinline)) static u32 saveDomain(u8* m, u64 size, int user_buffer, HipcParsedRequest* req, u8* d, u32 object) {
+    const u32 at = object & 0xFFFF;
+    if (at >= SAVE_SLOTS || save_slots[at].kind == SaveFree) {
+        saveAnswerDomain(m, SAVE_NONE, 0, 0, 0);
+        return 0;
+    }
+    char paths[2][0x301];
+    const int fs = save_slots[at].kind == SaveFs;
+    const Handle real = fs ? save_sd : save_slots[at].real;
+    // the domain's 16 bytes out: what follows them moved down, four words fewer
+    u32 lists = req->meta.num_recv_statics;
+    if (lists == HIPC_AUTO_RECV_STATIC) lists = 1;
+    u8* end = (u8*)req->data.data_words + 4 * req->meta.num_data_words + 8 * lists;
+    const u64 limit = user_buffer ? size : 0x100;
+    if (end > m + limit || d + 32 > end || req->meta.num_data_words < 8 ||
+        (fs && !savePaths(req, save_users[save_slots[at].user % SAVE_USERS].prefix, paths))) {
+        saveAnswerDomain(m, SAVE_NONE, 0, 0, 0);
+        return 0;
+    }
+    const u32 token = rd32(d + 12);  // (a request with a context: its token goes with it)
+    for (u8* p = d; p + 16 < end; p++) p[0] = p[16];
+    put32(d + 12, token);
+    u32 w1 = rd32(m + 4);
+    const u32 list_at = w1 >> 20 & 0x7FF;  // (where the receive list is, in words, when the SDK says so)
+    w1 = (w1 & ~0x3FFu) | ((req->meta.num_data_words - 4) & 0x3FF);
+    if (list_at >= 4) w1 = (w1 & ~(0x7FFu << 20)) | (list_at - 4) << 20;
+    put32(m + 4, w1);
+    const u32 rc = saveSend(m, size, real, user_buffer);
+    if (rc) return rc;
+    const HipcResponse answer = hipcParseResponse(m);
+    const u8* words = (const u8*)answer.data_words;
+    const u8* s = m + (((u64)(words - m) + 15) & ~15ull);
+    u8 raw[0xD0];
+    u32 result = SAVE_NONE, made = 0, raw_size = 0;
+    if (s + 16 <= m + limit && rd32(s) == SFCO) {
+        result = rd32(s + 8);
+        const s64 had = (s64)answer.num_data_words * 4 - (s64)(s - words) - 16;
+        raw_size = had < 0 ? 0 : had > (s64)sizeof raw ? (u32)sizeof raw : (u32)had;
+        if (s + 16 + raw_size > m + limit) raw_size = 0;
+        for (u32 k = 0; k < raw_size; k++) raw[k] = s[16 + k];
+    }
+    if (answer.num_move_handles) {
+        const Handle given = answer.move_handles[0];
+        const int slot = result ? -1 : saveSlot(SaveObject, 0, given);
+        if (slot < 0) {
+            svcCloseHandle(given);
+            if (!result) result = SAVE_NONE;
+        } else {
+            made = 0x4E580000u | (u32)slot;
+        }
+    }
+    saveAnswerDomain(m, result, raw, raw_size, made);
+    return 0;
+}
+
+/// A request to the save's file system as a session of its own: its paths
+/// given the user's folder, and sent to the card's file system as it is.
+/// The session's own commands are answered here, since the card's file system
+/// is one session shared by every user's save: a copy of the session is
+/// another of the module's (the same user), how large a buffer it takes is
+/// the card's to say, and it is never made a domain.
+/// (Apart, as saveDomain is, so that the room for the paths is taken from the
+/// stack only when a save is really asked of.)
+__attribute__((noinline)) static u32 saveSession(u8* m, u64 size, int user_buffer, u32 at) {
+    HipcParsedRequest req = hipcParseRequest(m);
+    const u32 type = req.meta.type;
+    if (type == 5 || type == 7) {
+        const u8* d = saveData(m, &req);
+        const u32 cmd = d + 16 <= m + (user_buffer ? size : 0x100) && rd32(d) == SFCI ? rd32(d + 8) : ~0u;
+        if (cmd == 3) return saveSend(m, size, save_sd, user_buffer);
+        if (cmd == 2 || cmd == 4) {
+            const int slot = saveSlot(SaveFs, save_slots[at].user, 0);
+            if (slot < 0) saveAnswerPlain(m, SAVE_NONE, 0);
+            else saveAnswerPlain(m, 0, 0x50000000u | (u32)slot);
+            return 0;
+        }
+        saveAnswerPlain(m, SAVE_NONE, 0);
+        return 0;
+    }
+    char paths[2][0x301];
+    if (!savePaths(&req, save_users[save_slots[at].user % SAVE_USERS].prefix, paths)) {
+        saveAnswerPlain(m, SAVE_NONE, 0);
+        return 0;
+    }
+    return saveSend(m, size, save_sd, user_buffer);
+}
+
+/// A request the SDK sends, looked at for the saves. 1: answered here (*out is
+/// what the system call returns); 0: not the module's.
+__attribute__((noinline)) static int savesTry(u8* m, u64 size, u32 h, int user_buffer, u32* out) {
+    if (!save_state) return 0;
+    const u32 type = rd32(m) & 0xFFFF;
+    if (SAVE_HANDLE(h)) {  // the save's file system, as a session of its own
+        const u32 at = h & 0xFFFF;
+        if (type == 2 || at >= SAVE_SLOTS || save_slots[at].kind != SaveFs) {
+            *out = 0xF601;
+            return 1;
+        }
+        *out = saveSession(m, size, user_buffer, at);
+        return 1;
+    }
+    if (type != 4 && type != 6) return 0;
+    HipcParsedRequest req = hipcParseRequest(m);
+    u8* d = saveData(m, &req);
+    const u8* end = (const u8*)req.data.data_words + 4 * req.meta.num_data_words;
+    if (end > m + (user_buffer ? size : 0x100) || d + 16 > end) return 0;
+    // (a request to open a save brings nothing but its numbers: no buffer, no handle, no process id)
+    const int bare = !(rd32(m) >> 16) && !(rd32(m + 4) >> 31);
+    u64 lo, hi;
+    if (rd32(d) == SFCI) {  // no domain
+        const u32 cmd = rd32(d + 8);
+        if ((cmd != 51 && cmd != 53) || !bare || d + 16 + 0x48 > end || d + 16 + 0x48 + 16 < end || !saveAsked(d + 16, &lo, &hi)) return 0;
+        const int user = save_state == 1 ? saveUser(lo, hi) : -1;
+        const int slot = user < 0 ? -1 : saveSlot(SaveFs, (u8)user, 0);
+        if (slot < 0) saveAnswerPlain(m, SAVE_NONE, 0);
+        else saveAnswerPlain(m, 0, 0x50000000u | (u32)slot);
+        *out = 0;
+        return 1;
+    }
+    if (d[0] == 2 && SAVE_OBJECT(rd32(d + 4))) {  // an object of the module's closed
+        const u32 at = rd32(d + 4) & 0xFFFF;
+        if (at < SAVE_SLOTS) {
+            saveTake();
+            const u8 kind = save_slots[at].kind;
+            const Handle real = save_slots[at].real;
+            save_slots[at].kind = SaveFree;
+            saveGive();
+            if (kind == SaveObject) svcCloseHandle(real);
+        }
+        zero(m, 0x100);
+        *out = 0;
+        return 1;
+    }
+    if (d[0] != 1 || d + 32 > end || rd32(d + 16) != SFCI) return 0;
+    const u32 object = rd32(d + 4);
+    if (SAVE_OBJECT(object)) {
+        *out = saveDomain(m, size, user_buffer, &req, d, object);
+        return 1;
+    }
+    const u32 cmd = rd32(d + 24);
+    // (in a domain: no object brought, and the header's own count of what follows it: the request's 16 bytes and the 0x48)
+    if ((cmd != 51 && cmd != 53) || !bare || d[1] || (d[2] | d[3] << 8) != 0x58 || d + 32 + 0x48 > end || !saveAsked(d + 32, &lo, &hi)) return 0;
+    const int user = save_state == 1 ? saveUser(lo, hi) : -1;
+    const int slot = user < 0 ? -1 : saveSlot(SaveFs, (u8)user, 0);
+    if (slot < 0) saveAnswerDomain(m, SAVE_NONE, 0, 0, 0);
+    else saveAnswerDomain(m, 0, 0, 0, 0x4E580000u | (u32)slot);
+    *out = 0;
+    return 1;
+}
+
 /// A patched system call: r holds x0-x7 in, and x0-x7 out.
 __attribute__((visibility("hidden"))) void standinSvc(u64* r, u32 n) {
     switch (n) {
     case 0x21: {
         const u32 h = (u32)r[0];
-        r[0] = STOOD_HANDLE(h) ? standinAnswer(tls(), h) : sendReal(tls(), 0x100, h, 0);
+        u32 saved = 0;
+        if (STOOD_HANDLE(h)) r[0] = standinAnswer(tls(), h);
+        else if (savesTry(tls(), 0x100, h, 0, &saved)) r[0] = saved;
+        else r[0] = sendReal(tls(), 0x100, h, 0);
         return;
     }
     case 0x22: {
         const u32 h = (u32)r[2];
         u8* m = (u8*)r[0];
-        r[0] = STOOD_HANDLE(h) ? standinAnswer(m, h) : sendReal(m, r[1], h, 1);
+        u32 saved = 0;
+        if (STOOD_HANDLE(h)) r[0] = standinAnswer(m, h);
+        else if (r[1] >= 0x100 && savesTry(m, r[1], h, 1, &saved)) r[0] = saved;
+        else r[0] = sendReal(m, r[1], h, 1);
         return;
     }
     case 0x16:
+        if (SAVE_HANDLE(r[0])) {  // the save's file system closed: its place free again
+            const u32 at = (u32)r[0] & 0xFFFF;
+            if (at < SAVE_SLOTS) {
+                saveTake();
+                if (save_slots[at].kind == SaveFs) save_slots[at].kind = SaveFree;
+                saveGive();
+            }
+            r[0] = 0;
+            return;
+        }
         r[0] = STOOD_HANDLE(r[0]) ? 0 : svcCloseHandle((Handle)r[0]);
         return;
     case 0x12:
@@ -397,14 +748,15 @@ static struct {
     u32 numbers[MAX_SITES];
 } work;
 
-static void install(void) {
+/// 1 when the SDK's calls were patched (both writes done); 0 when the game is left as it is.
+static int install(void) {
     // The SDK's code: the region that holds its SM client.
     MemoryInfo info = {0};
     u32 page = 0;
     if (!nnSmGetServiceHandle ||
         R_FAILED(svcQueryMemory(&info, &page, (u64)(uintptr_t)nnSmGetServiceHandle)) ||
         info.perm != Perm_Rx || !info.size)
-        return;
+        return 0;
     static const u32 numbers[] = {0x21, 0x22, 0x16, 0x12, 0x17, 0x18};
     void (*const entries[])(void) = {standinEntry21, standinEntry22, standinEntry16,
                                      standinEntry12, standinEntry17, standinEntry18};
@@ -418,11 +770,11 @@ static void install(void) {
         u32 which = 0;
         while (which < 6 && numbers[which] != n) which++;
         if (which == 6) continue;
-        if (found == MAX_SITES) return;  // more than expected: leave the game as it is
+        if (found == MAX_SITES) return 0;  // more than expected: leave the game as it is
         work.sites[found] = info.addr + k * 4;
         work.numbers[found++] = which;
     }
-    if (!found) return;
+    if (!found) return 0;
 
     const u64 tramp = (u64)(uintptr_t)standinTrampolines;
     for (u32 k = 0; k < found; k++) {
@@ -430,14 +782,14 @@ static void install(void) {
         const u64 entry = (u64)(uintptr_t)entries[work.numbers[k]];
         if (!branchFits(work.sites[k], t) || !branchFits(t + 12, work.sites[k] + 4) ||
             !branchFits(t + 4, entry))
-            return;
+            return 0;
     }
 
     Service ro;
-    if (R_FAILED(openRo(&ro))) return;
+    if (R_FAILED(openRo(&ro))) return 0;
     if (R_FAILED(kaihenAttachProcess(&ro))) {
         serviceClose(&ro);
-        return;
+        return 0;
     }
     // The trampolines first, in one range: brk until now.
     u32* tp = work.tramp_payload;
@@ -459,9 +811,40 @@ static void install(void) {
             work.site_payload[2 * k] = svcWord(numbers[work.numbers[k]]);
             work.site_payload[2 * k + 1] = branch(work.sites[k], tramp + 16 * k, 0);
         }
-        kaihenWriteCode(&ro, work.writes, found, work.site_payload, 8 * found, 0);
+        rc = kaihenWriteCode(&ro, work.writes, found, work.site_payload, 8 * found, 0);
     }
     serviceClose(&ro);
+    return R_SUCCEEDED(rc);
+}
+
+/// The SD card opened for the saves, when the installing tool set their
+/// folder: through RO and HEN, as a game's description has no SD permission.
+static void savesOpen(void) {
+    if (!standinSaves.dir[0]) return;
+    save_state = 2;
+    Service ro = {0}, hen = {0}, root = {0}, sd = {0};
+    if (R_FAILED(openRo(&ro))) return;
+    if (R_FAILED(kaihenAttachProcess(&ro))) {
+        serviceClose(&ro);
+        return;
+    }
+    Result rc = kaihenOpenHomebrewSession(&ro, &hen);
+    serviceClose(&ro);
+    if (R_FAILED(rc)) return;
+    Handle root_handle = INVALID_HANDLE;
+    rc = henGetFilesystemRoot(&hen, &root_handle);
+    serviceClose(&hen);
+    if (R_FAILED(rc)) return;
+    serviceCreate(&root, root_handle);
+    rc = serviceDispatch(&root, 18, .out_num_objects = 1, .out_objects = &sd);  // OpenSdCardFileSystem
+    serviceClose(&root);
+    if (R_FAILED(rc)) return;
+    save_sd = sd.session;
+    save_state = 1;
+    char dir[sizeof standinSaves.dir];
+    for (u32 k = 0; k < sizeof dir; k++) dir[k] = standinSaves.dir[k];
+    dir[sizeof dir - 1] = 0;
+    saveMkdir(dir);
 }
 
 #ifdef STANDIN_SDPROBE
@@ -557,7 +940,11 @@ held:
 /// rtld runs this (DT_INIT) after it relocated the game's modules, before the
 /// game's main.
 __attribute__((visibility("hidden"))) void standinInit(void) {
-    install();
+    const int patched = install();
+    // (the saves were to be served from the card, so the tool didn't swap them: with the SDK's calls not patched the game would
+    // save into the title's own. Ended here instead, before its main; the tool's option is to be turned off for this game)
+    if (standinSaves.dir[0] && !patched) svcExitProcess();
+    savesOpen();
 #ifdef STANDIN_SDPROBE
     sdProbe();
 #endif
