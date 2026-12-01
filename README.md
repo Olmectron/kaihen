@@ -19,6 +19,23 @@ The whole-ROMFS work (nx2-layered, `romfs.whole`, `romfs.layer.bin`,
 `exefs/main.npdm.srs.<hex>`) is kept on the `whole-ROMFS` branch, not on
 `main`.
 
+## About this fork (nx2)
+
+This branch, `nx2-20261201-autoloader-1.5`, is that fork's `20261201.2` (the
+changes above) with the additions of `nx2-20261201` for tools that run a game from SD card files (nx2-layered,
+nx2-flow). A title folder that doesn't use them behaves exactly as with stock
+kaiHEN. All of them are marked "(nx2 fork)" in the code.
+
+| In `sdmc:/kaihen/contents/<id>/` | Effect |
+| --- | --- |
+| `romfs.layer.bin` | With `romfs.replace`: a second RomFS image, one file, laid over `romfs.bin` and under the loose files of `romfs/` (an update kept apart from the base, or a mod packed as an image). One whose header doesn't fit its size is left out. |
+| `romfs.whole` | The earlier fork's name for `romfs.replace`, taken as it. |
+
+Stock 20261201 already has what the earlier fork added for this
+(`romfs.replace` for a whole RomFS image; a loose `main.npdm` with the
+game's ACID and ACI0 for its header fields, such as the system resource size
+and the main thread's stack size), so those are used as they are.
+
 ## Warning
 
 It's still a work in progress, and might have bugs.
