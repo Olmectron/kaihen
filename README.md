@@ -30,6 +30,26 @@ kaiHEN. All of them are marked "(nx2 fork)" in the code.
 | --- | --- |
 | `romfs.layer.bin` | With `romfs.replace`: a second RomFS image, one file, laid over `romfs.bin` and under the loose files of `romfs/` (an update kept apart from the base, or a mod packed as an image). One whose header doesn't fit its size is left out. |
 | `romfs.whole` | The earlier fork's name for `romfs.replace`, taken as it. |
+| `nx2.ini` | Where the title's RomFS mods are read from, so that files kept elsewhere on the SD card need not be moved into this folder (see below). |
+
+`nx2.ini` (paths start at the SD card's root; `;` or `#` start a comment):
+
+```ini
+[romfs]
+image = /nx2/game/romfs.bin       ; instead of romfs.bin (a file or a folder of parts)
+replace = 1                       ; the image replaces the game's RomFS (as romfs.replace)
+layer = /nx2/game/update.bin      ; instead of romfs.layer.bin
+dir = /nx2/game/mods/A/romfs      ; loose files, instead of romfs/ (up to 5;
+dir = /nx2/game/mods/B/romfs      ;  a file in several is taken from the last)
+
+[saves]
+dir = /nx2/game/saves             ; read by tools; not used by HEN yet
+```
+
+Each key is optional; without `dir` lines the loose files still come from
+`romfs/`. A folder that isn't there is skipped. `status.txt` says when the
+last game had an `nx2.ini`, and when some of its lines weren't understood.
+The ExeFS still comes from the title's `exefs/` folder.
 
 Stock 20261201 already has what the earlier fork added for this
 (`romfs.replace` for a whole RomFS image; a loose `main.npdm` with the

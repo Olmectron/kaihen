@@ -8,6 +8,7 @@
 #include "layeredfs_install_plan.hpp"
 #include "layeredfs_snapshot.hpp"
 #include "layeredfs_view_prep.hpp"
+#include "nx2_paths.hpp"
 #include "layeredfs_program_context.hpp"
 #include "../../common/result.hpp"
 #include "../../common/ro_dmnt.h"
@@ -422,7 +423,7 @@ void LayeredFsController::checkHealth() {
 
 /// Writes one line that says whether mods are on, and if not, why.
 void LayeredFsController::writeStatusFile() const {
-    char text[256];
+    char text[384];
     const HenLayeredFsStatus& status = status_;
     int length = 0;
     switch (status.phase) {
@@ -440,12 +441,25 @@ void LayeredFsController::writeStatusFile() const {
             } else if (last_has_image_) {
                 std::snprintf(image, sizeof(image), ", romfs.bin");
             }
+            // (nx2 fork) what the title's nx2.ini changed
+            const Nx2Paths::Config& nx2 = Nx2Paths::last();
+            char paths[96] = "";
+            if (nx2.present) {
+                std::snprintf(paths, sizeof(paths),
+                    "; nx2.ini: %u loose folder%s%s%s%s",
+                    static_cast<unsigned>(nx2.dir_count),
+                    nx2.dir_count == 1 ? "" : "s",
+                    nx2.image[0] ? ", image" : "",
+                    nx2.layer[0] ? ", layer" : "",
+                    nx2.ignored ? ", some lines not understood" : "");
+            }
             length = std::snprintf(text, sizeof(text),
                 "LayeredFS: on\nLast game: mods read from "
-                "sdmc:/kaihen/contents/%016lx/ (%u loose RomFS files%s%s)\n",
+                "sdmc:/kaihen/contents/%016lx/ (%u loose RomFS files%s%s%s)\n",
                 last_folder_id_, static_cast<unsigned>(last_loose_files_),
                 image,
-                last_image_replaces_ ? ", replacing the game's RomFS" : "");
+                last_image_replaces_ ? ", replacing the game's RomFS" : "",
+                paths);
         }
         break;
     case HenLayeredFsPhase_Unsafe:

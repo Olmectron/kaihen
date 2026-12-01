@@ -229,7 +229,16 @@ struct ModSources {
     /// path; empty otherwise.
     char layer_path[LayeredFs::SdTreePathCapacity] = {};
 
+    /// (nx2 fork) The title, for its nx2.ini's loose folders.
+    u64 program_id = 0;
+
     u64 imageSource() const { return loose.count() + 1; }
+    /// (nx2 fork) The folder a loose file is read from.
+    const char* looseRoot(size_t index) const {
+        const char* root =
+            layeredFsLooseRoot(program_id, loose.sourceOffset(index));
+        return root ? root : romfs_root;
+    }
 };
 
 bool addImageFile(void* context, const char* path, u64 data_offset,
@@ -283,15 +292,35 @@ Result gatherInputs(const ModSources& sources,
     }
 
     size_t used = 0;
-    for (size_t index = 0; index < loose.count(); index++) {
-        inputs[used++] = {loose.path(index), loose.size(index),
-                          loose.size(index) ? index + 1 : 0};
+    for (size_t index = 0; index < loose.count(); index++)
         sorted_loose[index] = index;
-    }
+    // (nx2 fork) equal paths, from nx2.ini's loose folders, sort the later
+    // folder's first
     std::sort(sorted_loose, sorted_loose + loose.count(),
               [&](size_t left, size_t right) {
-                  return std::strcmp(loose.path(left), loose.path(right)) < 0;
+                  const int order =
+                      std::strcmp(loose.path(left), loose.path(right));
+                  if (order) return order < 0;
+                  return loose.sourceOffset(left) > loose.sourceOffset(right);
               });
+    bool* shadowed = static_cast<bool*>(
+        std::calloc(loose.count() + 1, sizeof(bool)));
+    if (!shadowed) {
+        std::free(inputs);
+        std::free(sorted_loose);
+        return NoMemory;
+    }
+    for (size_t index = 1; index < loose.count(); index++) {
+        if (!std::strcmp(loose.path(sorted_loose[index - 1]),
+                         loose.path(sorted_loose[index])))
+            shadowed[sorted_loose[index]] = true;
+    }
+    for (size_t index = 0; index < loose.count(); index++) {
+        if (shadowed[index]) continue;
+        inputs[used++] = {loose.path(index), loose.size(index),
+                          loose.size(index) ? index + 1 : 0};
+    }
+    std::free(shadowed);
     for (size_t index = 0; index < image.count(); index++) {
         const char* path = image.path(index);
         const size_t* begin = sorted_loose;
@@ -349,7 +378,7 @@ Result nameRangeFiles(LayeredFsInstallation& installation, u64 program_id,
         } else if (range.file_object == sources.imageSource()) {
             // file_offset is already the file's data offset in the image.
         } else if (range.file_object) {
-            range.directory = sources.romfs_root;
+            range.directory = sources.looseRoot(range.file_object - 1);
             range.name = sources.loose.path(range.file_object - 1);
             range.file_object = 0;
         }
@@ -458,6 +487,7 @@ Result buildLayeredFsSnapshot(LayeredFsInstallation& installation,
     const bool replaces = image_layout && image_replaces;
     LayeredFsLooseCatalog image;
     ModSources sources = {catalog, {}, image, {}};
+    sources.program_id = program_id;
     Result result = snapshot->program_id ? 0 : InvalidInput;
     if (R_SUCCEEDED(result) &&
         !formatLayeredFsRomfsRoot(program_id, sources.romfs_root))

@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// (nx2 fork) See nx2_paths.hpp.
+#include "nx2_paths.hpp"
+
+#include <cstring>
+
+#include "layeredfs_service_catalog.hpp"
+
+namespace Nx2Paths {
+namespace {
+
+Config g_config;
+/// Large enough for a few dozen paths; a longer file is read up to here.
+constexpr size_t MaxFileSize = 8192;
+char g_text[MaxFileSize + 1];
+
+bool isSpace(char c) { return c == ' ' || c == '\t' || c == '\r'; }
+
+/// The trimmed [begin, end) of a line part.
+void trim(const char*& begin, const char*& end) {
+    while (begin < end && isSpace(*begin)) begin++;
+    while (end > begin && isSpace(end[-1])) end--;
+}
+
+bool equals(const char* begin, const char* end, const char* word) {
+    const size_t length = std::strlen(word);
+    if (static_cast<size_t>(end - begin) != length) return false;
+    for (size_t i = 0; i < length; i++) {
+        char c = begin[i];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        if (c != word[i]) return false;
+    }
+    return true;
+}
+
+/// Copies an SD path: "sdmc:" dropped, it must then start with '/', and
+/// "//", "/./" and "/../" are refused.
+bool copyPath(const char* begin, const char* end,
+              char (&output)[LayeredFs::SdTreePathCapacity]) {
+    if (end - begin >= 5 && equals(begin, begin + 5, "sdmc:")) begin += 5;
+    const size_t length = static_cast<size_t>(end - begin);
+    if (!length || *begin != '/' || length >= sizeof(output)) return false;
+    for (size_t i = 0; i < length; i++) {
+        const char c = begin[i];
+        if (c == '\\' || c == ':' || c == '\0') return false;
+        if (c == '/' && i + 1 < length && begin[i + 1] == '/') return false;
+        if (c == '/' && i + 1 < length && begin[i + 1] == '.') {
+            const char next = i + 2 < length ? begin[i + 2] : '/';
+            if (next == '/' ||
+                (next == '.' && (i + 3 >= length || begin[i + 3] == '/')))
+                return false;
+        }
+    }
+    std::memcpy(output, begin, length);
+    // A folder named with a trailing '/' is taken without it.
+    size_t used = length;
+    while (used > 1 && output[used - 1] == '/') used--;
+    output[used] = '\0';
+    return true;
+}
+
+} // namespace
+
+void parse(const char* text, size_t size, Config* config) {
+    enum class Section { None, Romfs, Saves, Other } section = Section::None;
+    const char* at = text;
+    const char* const stop = text + size;
+    while (at < stop) {
+        const char* line_end = at;
+        while (line_end < stop && *line_end != '\n') line_end++;
+        const char* begin = at;
+        const char* end = line_end;
+        at = line_end < stop ? line_end + 1 : stop;
+        // A comment runs to the end of the line; paths can't hold ';' or '#'.
+        for (const char* c = begin; c < end; c++) {
+            if (*c == ';' || *c == '#') {
+                end = c;
+                break;
+            }
+        }
+        trim(begin, end);
+        if (begin == end) continue;
+        if (*begin == '[') {
+            if (end[-1] != ']') {
+                config->ignored++;
+                section = Section::Other;
+                continue;
+            }
+            const char* name = begin + 1;
+            const char* name_end = end - 1;
+            trim(name, name_end);
+            section = equals(name, name_end, "romfs") ? Section::Romfs
+                : equals(name, name_end, "saves")     ? Section::Saves
+                                                      : Section::Other;
+            continue;
+        }
+        const char* equal = begin;
+        while (equal < end && *equal != '=') equal++;
+        if (equal == end) {
+            config->ignored++;
+            continue;
+        }
+        const char* key = begin;
+        const char* key_end = equal;
+        const char* value = equal + 1;
+        const char* value_end = end;
+        trim(key, key_end);
+        trim(value, value_end);
+
+        bool understood = false;
+        if (section == Section::Romfs) {
+            if (equals(key, key_end, "image")) {
+                understood = copyPath(value, value_end, config->image);
+            } else if (equals(key, key_end, "layer")) {
+                understood = copyPath(value, value_end, config->layer);
+            } else if (equals(key, key_end, "replace")) {
+                understood = value_end - value == 1 &&
+                             (*value == '0' || *value == '1');
+                if (understood) config->replace = *value == '1';
+            } else if (equals(key, key_end, "dir")) {
+                understood = config->dir_count < MaxDirs &&
+                    copyPath(value, value_end,
+                             config->dirs[config->dir_count]);
+                if (understood) config->dir_count++;
+            }
+        } else if (section == Section::Saves) {
+            if (equals(key, key_end, "dir"))
+                understood = copyPath(value, value_end, config->saves);
+        } else if (section == Section::Other) {
+            understood = true; // another tool's section
+        }
+        if (!understood) config->ignored++;
+    }
+}
+
+void load(FsFileSystem* sd, u64 program_id) {
+    g_config = {};
+    g_config.program_id = program_id;
+    char path[LayeredFs::SdTreePathCapacity] = {};
+    // ".../<id>/romfs" -> ".../<id>/nx2.ini"
+    if (!sd || !formatLayeredFsRomfsRoot(program_id, path)) return;
+    const size_t length = std::strlen(path);
+    constexpr char Name[] = "nx2.ini";
+    if (length < 5 || length - 5 + sizeof(Name) > sizeof(path)) return;
+    std::memcpy(path + length - 5, Name, sizeof(Name));
+
+    FsFile file = {};
+    if (R_FAILED(fsFsOpenFile(sd, path, FsOpenMode_Read, &file))) return;
+    u64 read = 0;
+    const Result result =
+        fsFileRead(&file, 0, g_text, MaxFileSize, FsReadOption_None, &read);
+    fsFileClose(&file);
+    if (R_FAILED(result) || read > MaxFileSize) return;
+    g_text[read] = '\0';
+    g_config.present = true;
+    parse(g_text, static_cast<size_t>(read), &g_config);
+}
+
+const Config* forTitle(u64 program_id) {
+    return g_config.present && g_config.program_id == program_id
+        ? &g_config : nullptr;
+}
+
+const Config& last() { return g_config; }
+
+} // namespace Nx2Paths
