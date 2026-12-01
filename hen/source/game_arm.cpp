@@ -21,8 +21,6 @@ constexpr Result PathNotFound = MAKERESULT(2, 1);
 /// The content attributes of the game's code file system, in Loader's
 /// OpenCodeFileSystem request and in readSignedPolicy.
 constexpr u32 GameAttributes = 1;
-/// The content attributes of a Switch 1 game's code mount.
-constexpr u32 Switch1CodeAttributes = 0;
 constexpr u32 NativeNpadRevision = 5;
 constexpr char GamePackagePath[] = "@Sdcard:/kaihen/bin/game/exefs.nsp";
 constexpr char GameMainPath[] = "/kaihen/bin/game/main";
@@ -427,11 +425,14 @@ Result GameArm::inspectGameRequest(const u8 request[ounce::LoaderRequestSize],
     }
     title = arguments.program_id;
     storage = arguments.storage_id;
-    if (arguments.content_attributes == GameAttributes) {
-        kind = GameRequest::Game;
-    } else if ((title >> 56) == 0x01 &&
-               arguments.content_attributes == Switch1CodeAttributes) {
+    // A Switch 1 title keeps its 01 ID. It may mount with no content
+    // attributes (a plain Switch 1 game) or with attributes 1 (a Switch 2
+    // Edition running its Switch 1 program). Both are served through the
+    // rtld path; the native package path is only for 04 native titles.
+    if ((title >> 56) == 0x01) {
         kind = GameRequest::Switch1Game;
+    } else if (arguments.content_attributes == GameAttributes) {
+        kind = GameRequest::Game;
     } else {
         kind = GameRequest::UnsupportedGame;
     }
@@ -597,7 +598,11 @@ Result GameArm::receiveGameMount() {
         status_.mounts = 1;
         return 0;
     }
-    if (status_.mounts != 1 || !first_closed_ || added.object == first_.object) {
+    // first_closed_ proves the first CodeFS object is gone. Loader may reuse
+    // the same address for the second object, so added.object == first_.object
+    // is not a duplicate-mount signal; rejecting it made native S2 fail
+    // whenever the allocator reused the address.
+    if (status_.mounts != 1 || !first_closed_) {
         return restoreGate(UnexpectedState);
     }
 
