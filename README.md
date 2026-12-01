@@ -2,6 +2,23 @@
 
 kaiHEN改変 is a homebrew environment and minimal custom firmware for Switch 2.
 
+This is the [SeanHeuc/kaihen](https://github.com/SeanHeuc/kaihen) fork used by
+[Civ-Autoloader](https://github.com/SeanHeuc/civ-autoloader). It is based on
+upstream 20261201 and carries only these changes:
+
+- **Switch 1 / Switch 2 Edition R launch fixes:** a Switch 2 Edition that runs
+  its Switch 1 program mounts its `01` code with content attributes 1, and
+  Loader may reuse the first CodeFS object address on the second mount. Both
+  are fixed in `hen/source/game_arm.cpp`; see
+  [ouncebrew/kaihen#47](https://github.com/ouncebrew/kaihen/pull/47).
+- **SD log:** `[log] sd = 1` in `sdmc:/kaihen/config/kaihen.ini` appends HEN's
+  log to `sdmc:/kaihen/hen-log.txt`. Off by default. See
+  [`hen/README.md`](hen/README.md#configuration).
+
+The whole-ROMFS work (nx2-layered, `romfs.whole`, `romfs.layer.bin`,
+`exefs/main.npdm.srs.<hex>`) is kept on the `whole-ROMFS` branch, not on
+`main`.
+
 ## Warning
 
 It's still a work in progress, and might have bugs.

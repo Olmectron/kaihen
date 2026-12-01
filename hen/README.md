@@ -13,11 +13,11 @@ work off it.
 ## Configuration
 
 HEN reads `sdmc:/kaihen/config/kaihen.ini` once, when the bootstrap gives it
-the FS root, before game arming, LayeredFS and the log sink start. It is an INI file, as
-Atmosphère's configuration files are: `[section]` lines, then `key = value`
-lines. A line that starts with `;` or `#` is a comment, and so is the rest
-of a line after a `;` that follows a space. Without the file, or for a
-missing key or a value that does not parse, HEN uses the default
+the FS root, before game arming, LayeredFS and the log sink start. It is an
+INI file, as Atmosphère's configuration files are: `[section]` lines, then
+`key = value` lines. A line that starts with `;` or `#` is a comment, and so
+is the rest of a line after a `;` that follows a space. Without the file, or
+for a missing key or a value that does not parse, HEN uses the default
 (`source/config.hpp`). Changes apply at HEN's next start.
 
 | Section | Key | Default | Values |
