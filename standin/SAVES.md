@@ -1,7 +1,10 @@
-# Saves on the SD card (nx2 fork): format and plan
+# Saves on the SD card (nx2 fork)
 
-Not implemented yet. This is the format the tools write and the way it would work, so that it can be tried step by step on a
-console.
+Implemented in the stand-in module (`source/standin.c`, "the game's saves on the SD card") and tried on a console: a game
+run in another title's place read and wrote its account saves in a folder of the SD card, with that title's saves deleted
+from the console. The tool that installs the module writes the folder into it (after the mark `NX2STANDIN-SAV1`: 0x200 bytes
+of path, then the game's id) and then swaps no saves. What follows is the design it was made from; where the two differ, the
+code is right. (The `[saves]` section of `nx2.ini` is not what the module reads: it is told the folder in its own file.)
 
 ## Format
 
