@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <cstring>
 #include "server.hpp"
+#include "log.hpp"
 
 namespace {
 
@@ -248,12 +249,14 @@ HenServer::CommandReply HenServer::serveRequest(const ReceivedRequest& request,
             reply.result = 0;
             reply.setData(status_);
         }
+        hen::logWrite("control status request");
         return reply;
     case HenControlCommand_GetGameStatus:
         if (!request.num_copy_handles) {
             reply.result = 0;
             reply.setData(game_.status());
         }
+        hen::logWrite("control game-status request");
         return reply;
     case HenControlCommand_GetApplicationLaunchStatus:
         if (!request.num_copy_handles) {
@@ -278,6 +281,10 @@ void HenServer::serveControlCommand(const ReceivedRequest& request, CommandReply
     const u32 copies = request.num_copy_handles;
     const Handle* handles = request.copy_handles;
 
+    hen::logWrite("control cmd=%u copies=%u data=%u",
+                  static_cast<unsigned>(request.command_id),
+                  static_cast<unsigned>(copies),
+                  static_cast<unsigned>(request.data_size));
     switch (request.command_id) {
     case HenControlCommand_ConfigureGame:
         if (!copies && request.data_size >= sizeof(HenGameConfig)) {
@@ -366,6 +373,9 @@ void HenServer::serveControlCommand(const ReceivedRequest& request, CommandReply
         reply.result = KAIHEN_RESULT_UNKNOWN_COMMAND;
         break;
     }
+    hen::logWrite("control cmd=%u result=0x%08x",
+                  static_cast<unsigned>(request.command_id),
+                  static_cast<unsigned>(reply.result));
 }
 
 /// The commands of a homebrew process's session.
@@ -464,6 +474,8 @@ Result HenServer::startGameArm(Handle bootstrap_process) {
     if (R_FAILED(rc)) {
         return rc;
     }
+    hen::logWrite("hen game-arm start pid=%llu",
+        static_cast<unsigned long long>(bootstrap_process));
     rc = game_.start(root, bootstrap_process);
     if (R_FAILED(rc)) {
         svcCloseHandle(root);
@@ -496,13 +508,15 @@ Result HenServer::adoptFilesystemRoot(Handle copied_root) {
         return MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized);
     }
     fs_root_ = copied_root;
-    layeredfs_.setFilesystemRoot(fs_root_);
 
-    // The configuration is read once, before game arming and LayeredFS
-    // start. A file that cannot be read leaves the defaults.
+    // The configuration is read once, before game arming, LayeredFS and the
+    // log sink start. A file that cannot be read leaves the defaults.
     KaihenConfigProblems problems;
     if (R_FAILED(loadKaihenConfig(fs_root_, &config_, &problems)))
         config_ = KaihenConfig{};
+    hen::logConfigure(copied_root, config_.log_sd);
+    hen::logWrite("hen fs-root 0x%x", static_cast<unsigned>(copied_root));
+    layeredfs_.setFilesystemRoot(fs_root_);
     layeredfs_.setConfig(config_);
     game_.setOverrideButton(config_.hbloader_override_button);
     return 0;

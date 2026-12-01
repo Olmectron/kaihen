@@ -13,7 +13,7 @@ work off it.
 ## Configuration
 
 HEN reads `sdmc:/kaihen/config/kaihen.ini` once, when the bootstrap gives it
-the FS root, before game arming and LayeredFS start. It is an INI file, as
+the FS root, before game arming, LayeredFS and the log sink start. It is an INI file, as
 Atmosphère's configuration files are: `[section]` lines, then `key = value`
 lines. A line that starts with `;` or `#` is a comment, and so is the rest
 of a line after a `;` that follows a space. Without the file, or for a
@@ -25,6 +25,7 @@ missing key or a value that does not parse, HEN uses the default
 | `layeredfs` | `enabled` | `1` | `1`/`true`: HEN installs LayeredFS and games get their mods. `0`/`false`: no mods. |
 | `modules` | `attach` | `0` | `1`: LayeredFS adds kaiHEN's attach module to every Switch 2 game, so that RO holds the game's process handle while it runs and plugins can reach the game (`../attach/README.md`). Turn it on for a plugin that needs it, such as a cheat engine. `0`: games run unchanged. Needs LayeredFS. |
 | `hbloader` | `override_key` | `R` | The button that, held when a game starts, opens hbmenu: `A`, `B`, `X`, `Y`, `LS`, `RS`, `L`, `R`, `ZL`, `ZR`, `PLUS`, `MINUS`, `DLEFT`, `DUP`, `DRIGHT` or `DDOWN`, as in Atmosphère's `override_config.ini`. Atmosphère's `!` (hbmenu unless the button is held) is not supported. |
+| `log` | `sd` | `0` | `1`/`true`: HEN appends its diagnostics to `sdmc:/kaihen/hen-log.txt` every two seconds. `0`/`false`: no log. |
 
 A game's own section, `[game.<program ID>]` with the program ID in 16 hex
 digits, overrides the global keys for that game. It can set `attach`. HEN
@@ -43,6 +44,9 @@ override_key = ZR
 [game.0400486024dec000]
 attach = 1
 ```
+
+`[log] sd` keeps a fixed-size log in memory and appends only the new lines
+to `sdmc:/kaihen/hen-log.txt` every two seconds. It is off by default.
 
 ## Control interface
 
