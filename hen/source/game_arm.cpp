@@ -378,7 +378,7 @@ Result GameArm::waitForInput() {
         return 0;
     }
 
-    if (!policy_ready_) {
+    if (!policy_ready_ && !layeredfs_binding_table_) {
         // The first R launch stays stock. PM identifies the running title,
         // then its live CodeFS supplies the signed policy for later launches.
         capture_pending_ = true;
@@ -389,6 +389,7 @@ Result GameArm::waitForInput() {
         status_.phase = HenGamePhase_WaitingForProcess;
         return 0;
     }
+    // LayeredFS ready OR policy captured: park the gate.
     state_ = State::ParkGate;
     status_.phase = HenGamePhase_Parking;
     return 0;
@@ -689,20 +690,27 @@ Result GameArm::capturePolicy() {
         NcmStorageId_SdCard,
         NcmStorageId_GameCard,
     };
+    // Switch 2 games use GameAttributes (1); Switch 1 games have
+    // content_attributes 0.  Try both so the first stock launch of a
+    // Switch 1 title can still capture its policy for later reuse.
+    const u32 attributes[] = { GameAttributes, 0 };
     for (u8 storage : storages) {
-        rc = readSignedPolicy(loader_root_, active_title_, storage, GameAttributes, &policy);
-        if (R_SUCCEEDED(rc)) {
-            rc = writeExeFsPackage(filesystem_root_, GameMainPath, GamePackageFile, policy);
+        for (u32 attr : attributes) {
+            rc = readSignedPolicy(loader_root_, active_title_, storage, attr, &policy);
             if (R_SUCCEEDED(rc)) {
-                rc = saveSignedPolicy(filesystem_root_, GamePolicyPath, policy);
-            }
-            if (R_SUCCEEDED(rc)) {
-                policy_ready_ = true;
-                active_storage_ = storage;
-                trace_.write(GameTracePoint_PolicyCaptured, 0, storage);
-                break;
+                rc = writeExeFsPackage(filesystem_root_, GameMainPath, GamePackageFile, policy);
+                if (R_SUCCEEDED(rc)) {
+                    rc = saveSignedPolicy(filesystem_root_, GamePolicyPath, policy);
+                }
+                if (R_SUCCEEDED(rc)) {
+                    policy_ready_ = true;
+                    active_storage_ = storage;
+                    trace_.write(GameTracePoint_PolicyCaptured, 0, storage);
+                    break;
+                }
             }
         }
+        if (policy_ready_) break;
     }
     if (policy_ready_ || capture_attempts_ >= CaptureAttempts) {
         if (!policy_ready_) {
