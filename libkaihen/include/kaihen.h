@@ -255,6 +255,16 @@ NX_INLINE Result henGetCurrentGameProcessHandle(Service* s, Handle* out) {
     );
 }
 
+/// Gets a COPY of FS's process handle, which kaihen/patch.h's functions take.
+/// The caller owns it. HEN answers NotInitialized while startup has not
+/// given it the handle yet. Protocol version 14.
+NX_INLINE Result henGetFilesystemProcess(Service* s, Handle* out) {
+    return serviceDispatch(s, HenHomebrewCommand_GetFilesystemProcess,
+        .out_handle_attrs = { SfOutHandleAttr_HipcCopy },
+        .out_handles = out,
+    );
+}
+
 /// Gets a borrowed FS-identity SM session by COPY. The caller owns its
 /// kernel handle but must not send SM Initialize or Close on this session.
 NX_INLINE Result henGetServiceManager(Service* s, Handle* out) {

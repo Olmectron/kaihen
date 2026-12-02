@@ -113,6 +113,7 @@ class HenServer {
 
     // Homebrew commands
     Result getCurrentGameProcessHandle(Handle* out_process);
+    Result getFilesystemProcess(Handle* out_process);
     Result openPlugin(const HenPluginName& name, Handle* out_session);
     void removePlugin(u32 index);
     void removeExitedPlugins();
