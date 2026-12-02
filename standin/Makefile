@@ -11,6 +11,10 @@ PREFIX := $(DEVKITPRO)/devkitA64/bin/aarch64-none-elf-
 ifeq ($(SDPROBE),1)
 OUT := build-sdprobe
 PROBE := -DSTANDIN_SDPROBE
+else ifneq ($(DIAG),)
+# make DIAG=1|2|3: test builds that do less (source/standin.c, STANDIN_DIAG), in build-diag<n>/.
+OUT := build-diag$(DIAG)
+PROBE := -DSTANDIN_DIAG=$(DIAG)
 else
 OUT := build
 PROBE :=
@@ -19,6 +23,13 @@ ARCH := $(SWITCH2_CPU) -mtp=soft -fPIC
 CFLAGS := $(ARCH) -std=gnu11 -O2 -Wall -Wextra -Werror -fvisibility=hidden \
     -ffunction-sections -fno-stack-protector -ffreestanding -MMD -MP \
     -D__SWITCH__ -D__SWITCH2__ $(PROBE) -I$(LIBOUNCE)/include -I../libkaihen/include
+
+# (DIAG=7: without hooks.s, to tell its part of the file from the rest)
+ifneq ($(filter 7 8 9,$(DIAG)),)
+HOOKS :=
+else
+HOOKS := $(OUT)/hooks.o
+endif
 
 all: $(OUT)/subsdk
 
@@ -31,11 +42,11 @@ $(OUT)/%.o: source/%.c | $(OUT)
 $(OUT)/%.o: source/%.s | $(OUT)
 	$(PREFIX)gcc $(ARCH) -c $< -o $@
 
-$(OUT)/standin.elf: $(OUT)/crt0.o $(OUT)/hooks.o $(OUT)/standin.o standin.ld
+$(OUT)/standin.elf: $(OUT)/crt0.o $(HOOKS) $(OUT)/standin.o standin.ld
 	$(PREFIX)gcc $(ARCH) -nostartfiles -shared -Wl,-T,standin.ld -Wl,--gc-sections \
 	    -Wl,-z,text -Wl,--build-id=sha1 -Wl,--hash-style=sysv -Wl,-init=standinInit \
 	    -Wl,-Bsymbolic -Wl,--exclude-libs=ALL \
-	    $(OUT)/crt0.o $(OUT)/hooks.o $(OUT)/standin.o -L$(LIBOUNCE)/lib -lounce_core -lc -lgcc -o $@
+	    $(OUT)/crt0.o $(HOOKS) $(OUT)/standin.o -L$(LIBOUNCE)/lib -lounce_core -lc -lgcc -o $@
 
 # The data segment is stored uncompressed, so that the tool that installs
 # the module can write the game's service list into it (standinAllowed).
@@ -44,7 +55,7 @@ $(OUT)/subsdk: $(OUT)/standin.elf
 	$(PYTHON) nso_plain.py $@.lz4 $@
 
 clean:
-	rm -rf build build-sdprobe
+	rm -rf build build-sdprobe build-diag1 build-diag2 build-diag3 build-diag4 build-diag5 build-diag6 build-diag7 build-diag8 build-diag9
 
 -include $(OUT)/*.d
 

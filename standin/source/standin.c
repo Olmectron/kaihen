@@ -651,8 +651,55 @@ __attribute__((noinline)) static int savesTry(u8* m, u64 size, u32 h, int user_b
     return 1;
 }
 
+#if defined(STANDIN_DIAG) && (STANDIN_DIAG == 7 || STANDIN_DIAG == 8 || STANDIN_DIAG == 9)
+// (builds 7 to 9: build 6 without hooks.s. Its entries and trampolines are these, never run)
+void standinEntry16(void) {}
+void standinEntry12(void) {}
+void standinEntry17(void) {}
+void standinEntry18(void) {}
+void standinEntry21(void) {}
+void standinEntry22(void) {}
+u32 standinTrampolines[64 * 4];
+#if STANDIN_DIAG == 8
+// (build 8: build 7 with its code made longer than a page, by instructions that do nothing and are never run)
+__asm__(".section .text.pad8, \"ax\"\n"
+        ".global standinPad8\n"
+        ".hidden standinPad8\n"
+        "standinPad8:\n"
+        ".fill 1200, 4, 0xd503201f\n"
+        ".previous\n");
+extern const u32 standinPad8[];
+#endif
+#if STANDIN_DIAG == 9
+// (build 9: build 7 with a few brk instructions in its code, never run, as the trampolines are before they are written)
+__asm__(".section .text.pad9, \"ax\"\n"
+        ".global standinPad9\n"
+        ".hidden standinPad9\n"
+        "standinPad9:\n"
+        ".fill 16, 4, 0xd4200000\n"
+        ".previous\n");
+extern const u32 standinPad9[];
+#endif
+#endif
 /// A patched system call: r holds x0-x7 in, and x0-x7 out.
 __attribute__((visibility("hidden"))) void standinSvc(u64* r, u32 n) {
+#if defined(STANDIN_DIAG) && (STANDIN_DIAG == 2 || STANDIN_DIAG >= 4)
+    // (a test build: the calls are patched, and every one goes to the kernel as it came)
+    switch (n) {
+    case 0x21: r[0] = svcSendSyncRequest((Handle)r[0]); return;
+    case 0x22: r[0] = svcSendSyncRequestWithUserBuffer((void*)r[0], r[1], (Handle)r[2]); return;
+    case 0x16: r[0] = svcCloseHandle((Handle)r[0]); return;
+    case 0x12: r[0] = svcClearEvent((Handle)r[0]); return;
+    case 0x17: r[0] = svcResetSignal((Handle)r[0]); return;
+    case 0x18: {
+        s32 index = -1;
+        r[0] = svcWaitSynchronization(&index, (const Handle*)r[1], (s32)r[2], r[3]);
+        r[1] = (u64)(s64)index;
+        return;
+    }
+    }
+    return;
+#endif
     switch (n) {
     case 0x21: {
         const u32 h = (u32)r[0];
@@ -748,6 +795,10 @@ static struct {
     u32 numbers[MAX_SITES];
 } work;
 
+#ifdef STANDIN_DIAG
+static u32 diag_found, diag_rc_ro = 0xFFFFFFFF, diag_rc_attach = 0xFFFFFFFF, diag_rc_tramp = 0xFFFFFFFF, diag_rc_sites = 0xFFFFFFFF;
+static u64 diag_site, diag_tramp;
+#endif
 /// 1 when the SDK's calls were patched (both writes done); 0 when the game is left as it is.
 static int install(void) {
     // The SDK's code: the region that holds its SM client.
@@ -786,11 +837,22 @@ static int install(void) {
     }
 
     Service ro;
+#ifdef STANDIN_DIAG
+    diag_found = found, diag_site = work.sites[0], diag_tramp = tramp;
+    diag_rc_ro = openRo(&ro);
+    if (R_FAILED(diag_rc_ro)) return 0;
+    diag_rc_attach = kaihenAttachProcess(&ro);
+    if (R_FAILED(diag_rc_attach)) {
+        serviceClose(&ro);
+        return 0;
+    }
+#else
     if (R_FAILED(openRo(&ro))) return 0;
     if (R_FAILED(kaihenAttachProcess(&ro))) {
         serviceClose(&ro);
         return 0;
     }
+#endif
     // The trampolines first, in one range: brk until now.
     u32* tp = work.tramp_payload;
     for (u32 k = 0; k < 4 * found; k++) *tp++ = 0xD4200000u;
@@ -803,6 +865,13 @@ static int install(void) {
     }
     work.writes[0] = (KaihenCodeWrite){tramp, 16 * found, KaihenCodeWriteFlag_CheckExpected};
     Result rc = kaihenWriteCode(&ro, work.writes, 1, work.tramp_payload, 2 * 16 * found, 0);
+#ifdef STANDIN_DIAG
+    diag_rc_tramp = rc;
+    if (STANDIN_DIAG == 5) {  // (the trampolines alone: the SDK's code isn't written)
+        serviceClose(&ro);
+        return 0;
+    }
+#endif
     if (R_SUCCEEDED(rc)) {
         // Then each call: its own instruction expected, a branch to its
         // trampoline written.
@@ -812,6 +881,9 @@ static int install(void) {
             work.site_payload[2 * k + 1] = branch(work.sites[k], tramp + 16 * k, 0);
         }
         rc = kaihenWriteCode(&ro, work.writes, found, work.site_payload, 8 * found, 0);
+#ifdef STANDIN_DIAG
+        diag_rc_sites = rc;
+#endif
     }
     serviceClose(&ro);
     return R_SUCCEEDED(rc);
@@ -847,7 +919,7 @@ static void savesOpen(void) {
     saveMkdir(dir);
 }
 
-#ifdef STANDIN_SDPROBE
+#if defined(STANDIN_SDPROBE) || (defined(STANDIN_DIAG) && (STANDIN_DIAG == 4 || STANDIN_DIAG == 5))
 // ---- a test build: does a game's module reach the SD card through HEN? ------
 // (make SDPROBE=1.) A game's description has no SD card permission, but RO
 // gives a module a HEN session (kaihenOpenHomebrewSession on an attached
@@ -860,7 +932,7 @@ static void savesOpen(void) {
 // so the game's start is held 6 seconds times the number of the step that
 // failed (1 ldr:ro, 2 attach, 3 HEN session, 4 file system root, 5 SD card,
 // 6 the file), to be told by the clock. Nothing else is touched.
-static char probe_text[1024];
+static char probe_text[4096];
 static u32 probe_used;
 static void probeSay(const char* s) {
     for (; *s && probe_used < sizeof probe_text - 1; s++) probe_text[probe_used++] = *s;
@@ -874,7 +946,7 @@ static void probeHex(const char* what, u32 v) {
     }
     probeSay("\n");
 }
-static void sdProbe(void) {
+__attribute__((unused)) static void sdProbe(void) {
     u32 step = 0;
     Service ro = {0}, hen = {0}, root = {0}, sd = {0}, file = {0};
     Result rc = openRo(&ro);
@@ -936,10 +1008,161 @@ held:
     if (step < 6) svcSleepThread(6000000000ull * (step + 1));
 }
 #endif
+#if defined(STANDIN_DIAG) && (STANDIN_DIAG == 4 || STANDIN_DIAG == 5)
+// (builds 4 and 5: what the memory at an address is, for the report: its block's start and size, permission, type and attribute)
+static void diagMemory(const char* what, u64 at) {
+    MemoryInfo info = {0};
+    u32 page = 0;
+    const Result rc = svcQueryMemory(&info, &page, at);
+    probeSay(what);
+    probeSay("\n");
+    probeHex("  query: ", rc);
+    probeHex("  at (high): ", (u32)(at >> 32));
+    probeHex("  at (low): ", (u32)at);
+    probeHex("  block (high): ", (u32)(info.addr >> 32));
+    probeHex("  block (low): ", (u32)info.addr);
+    probeHex("  size (high): ", (u32)(info.size >> 32));
+    probeHex("  size (low): ", (u32)info.size);
+    probeHex("  perm: ", info.perm);
+    probeHex("  type: ", info.type);
+    probeHex("  attr: ", info.attr);
+}
+// (the card opened before anything is patched, through RO and HEN, and kept: the reports are then written by the module's own
+// system calls, whatever became of the SDK's)
+static Service diag_sd;
+static u32 diagOpenSd(void) {
+    Service ro = {0}, hen = {0}, root = {0};
+    Result rc = openRo(&ro);
+    if (R_FAILED(rc)) return rc;
+    rc = kaihenAttachProcess(&ro);
+    if (R_SUCCEEDED(rc)) rc = kaihenOpenHomebrewSession(&ro, &hen);
+    serviceClose(&ro);
+    if (R_FAILED(rc)) return rc;
+    Handle root_handle = INVALID_HANDLE;
+    rc = henGetFilesystemRoot(&hen, &root_handle);
+    serviceClose(&hen);
+    if (R_FAILED(rc)) return rc;
+    serviceCreate(&root, root_handle);
+    rc = serviceDispatch(&root, 18, .out_num_objects = 1, .out_objects = &diag_sd);  // OpenSdCardFileSystem
+    serviceClose(&root);
+    return rc;
+}
+// what was said so far, written to a file of the card (made anew)
+static void diagWrite(const char* name) {
+    static char path[0x301];
+    u32 k = 0;
+    for (; name[k] && k < sizeof path - 1; k++) path[k] = name[k];
+    for (u32 z = k; z < sizeof path; z++) path[z] = 0;
+    Service file = {0};
+    const struct {
+        u32 option;
+        u64 size;
+    } make = {0, 0};
+    serviceDispatch(&diag_sd, 1, .buffer_attrs = {SfBufferAttr_HipcPointer | SfBufferAttr_In}, .buffers = {{path, sizeof path}});
+    serviceDispatchIn(&diag_sd, 0, make, .buffer_attrs = {SfBufferAttr_HipcPointer | SfBufferAttr_In}, .buffers = {{path, sizeof path}});
+    const u32 mode = FsOpenMode_Write | FsOpenMode_Append;
+    if (R_FAILED(serviceDispatchIn(&diag_sd, 8, mode, .buffer_attrs = {SfBufferAttr_HipcPointer | SfBufferAttr_In},
+                                   .buffers = {{path, sizeof path}}, .out_num_objects = 1, .out_objects = &file)))
+        return;
+    const struct {
+        u32 option;
+        u32 pad;
+        s64 offset;
+        u64 size;
+    } write = {FsWriteOption_Flush, 0, 0, probe_used};
+    serviceDispatchIn(&file, 1, write, .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_In | SfBufferAttr_HipcMapTransferAllowsNonSecure},
+                      .buffers = {{probe_text, probe_used}});
+    serviceClose(&file);
+}
+#endif
 
 /// rtld runs this (DT_INIT) after it relocated the game's modules, before the
 /// game's main.
 __attribute__((visibility("hidden"))) void standinInit(void) {
+#ifdef STANDIN_DIAG
+    // (test builds, make DIAG=n. 1: the module is loaded and does nothing. 2: the SDK's calls are patched and each goes to the
+    // kernel as it came; no service is stood in for and no saves are served. 3: RO is opened and the process attached, nothing
+    // written. The saves' folder is never read by these: the tool is to swap the saves, with its option off)
+    (void)standinAllowed.count, (void)standinSaves.title;  // (read, so that both stay in the file for the tool to find)
+    // (a test build serves no saves: a game whose tool left them to the module is ended here, before it can save into the
+    // title's own)
+    if (standinSaves.dir[0]) svcExitProcess();
+#if STANDIN_DIAG == 2
+    install();
+#elif STANDIN_DIAG == 4 || STANDIN_DIAG == 5
+    // (4: as 2, with a report on the card of what the memory was before and after and what each write answered,
+    // sdmc:/nx2/standin-sd-probe.txt. 5: the same with the trampolines written and the SDK's code left alone)
+    const u64 sdk = (u64)(uintptr_t)nnSmGetServiceHandle;
+    probeSay(STANDIN_DIAG == 5 ? "standin diag 5 (trampolines only)\n" : "standin diag 4 (patched, passed through)\n");
+    const u32 sd_rc = diagOpenSd();
+    if (sd_rc) {  // (no card, no report: held, so that it shows)
+        svcSleepThread(8000000000ull);
+        return;
+    }
+    diagMemory("before: the SDK's code", sdk);
+    diagMemory("before: the trampolines", (u64)(uintptr_t)standinTrampolines);
+    diagWrite("/nx2/standin-diag-1.txt");  // (before anything is written to the code)
+    const int done = install();
+    probeHex("install: ", (u32)done);
+    probeHex("sites found: ", diag_found);
+    probeHex("ldr:ro: ", diag_rc_ro);
+    probeHex("attach: ", diag_rc_attach);
+    probeHex("write, trampolines: ", diag_rc_tramp);
+    probeHex("write, sites: ", diag_rc_sites);
+    diagMemory("after: the SDK's code (the same address)", sdk);
+    if (diag_site) {
+        diagMemory("after: the first patched call", diag_site);
+        probeHex("  its word now: ", rd32((const volatile u8*)(uintptr_t)diag_site));
+    }
+    diagMemory("after: the trampolines", diag_tramp ? diag_tramp : (u64)(uintptr_t)standinTrampolines);
+    if (diag_tramp) {
+        const volatile u8* t = (const volatile u8*)(uintptr_t)diag_tramp;
+        probeHex("  its words now: ", rd32(t));
+        probeHex("  ", rd32(t + 4));
+        probeHex("  ", rd32(t + 8));
+        probeHex("  ", rd32(t + 12));
+    }
+    diagWrite("/nx2/standin-diag-2.txt");  // (after the writes, before any patched call is made)
+    // (then one of the SDK's patched calls, on purpose: sm asked for a session)
+    probeSay("a patched call is made now (the SDK's sm)\n");
+    diagWrite("/nx2/standin-diag-3.txt");
+    Handle again = INVALID_HANDLE;
+    Result call = nnSmInitialize();
+    probeHex("sm Initialize: ", call);
+    if (R_SUCCEEDED(call)) {
+        static const char Name[] = "ldr:ro";
+        call = nnSmGetServiceHandle(&again, Name, sizeof(Name) - 1);
+        probeHex("sm GetServiceHandle: ", call);
+        nnSmFinalize();
+        if (R_SUCCEEDED(call)) svcCloseHandle(again);
+    }
+    probeSay("the patched calls came back\n");
+    diagWrite("/nx2/standin-diag-4.txt");
+#elif STANDIN_DIAG >= 6 && STANDIN_DIAG <= 9
+    // (6: all of build 2's code and data in the file, and at run time only what build 3 does: whether a game that closes with
+    // build 2 closes for what the module holds, as it is loaded, or for what it does)
+    static volatile int never;
+    Service ro6 = {0};
+    if (R_SUCCEEDED(openRo(&ro6))) {
+        kaihenAttachProcess(&ro6);
+        serviceClose(&ro6);
+    }
+    if (never) install();
+#if STANDIN_DIAG == 8
+    if (never) never = (int)standinPad8[0];  // (kept in the file)
+#endif
+#if STANDIN_DIAG == 9
+    if (never) never = (int)standinPad9[0];
+#endif
+#elif STANDIN_DIAG == 3
+    Service ro = {0};
+    if (R_SUCCEEDED(openRo(&ro))) {
+        kaihenAttachProcess(&ro);
+        serviceClose(&ro);
+    }
+#endif
+    return;
+#endif
     const int patched = install();
     // (the saves were to be served from the card, so the tool didn't swap them: with the SDK's calls not patched the game would
     // save into the title's own. Ended here instead, before its main; the tool's option is to be turned off for this game)
