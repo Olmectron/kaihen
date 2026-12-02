@@ -4,13 +4,17 @@ kaiHEN改変 is a homebrew environment and minimal custom firmware for Switch 2.
 
 This is the [SeanHeuc/kaihen](https://github.com/SeanHeuc/kaihen) fork used by
 [Civ-Autoloader](https://github.com/SeanHeuc/civ-autoloader). It is based on
-upstream 20261201 and carries only these changes:
+official 20261201 and the later upstream PR #49 (HEN protocol 14), and carries
+only these changes:
 
 - **Switch 1 / Switch 2 Edition R launch fixes:** a Switch 2 Edition that runs
   its Switch 1 program mounts its `01` code with content attributes 1, and
   Loader may reuse the first CodeFS object address on the second mount. Both
   are fixed in `hen/source/game_arm.cpp`; see
   [ouncebrew/kaihen#47](https://github.com/ouncebrew/kaihen/pull/47).
+- **Switch 1 policy capture:** the first stock R launch of a Switch 1 game
+  mounts its code with content attributes 0. HEN now tries 1 and 0 when it
+  captures the signed policy, so later R launches can use the rtld path.
 - **SD log:** `[log] sd = 1` in `sdmc:/kaihen/config/kaihen.ini` appends HEN's
   log to `sdmc:/kaihen/hen-log.txt`. Off by default. See
   [`hen/README.md`](hen/README.md#configuration).

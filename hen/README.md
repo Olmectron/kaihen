@@ -116,4 +116,6 @@ only that program's session.
 When the player holds R while starting a native game, HEN lets the game's
 process start with the homebrew loader in place of the game. The first such
 launch runs the game normally while HEN saves its signed policy to the SD
-card; later launches start hbloader, which runs hbmenu.
+card; later launches start hbloader, which runs hbmenu. A Switch 1 game
+mounts its code with content attributes 0, so the capture tries both 1 and
+0.
