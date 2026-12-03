@@ -41,6 +41,12 @@ kernel does not let RO map; a module that runs inside the game uses the heap
 directly. Close the game's process handle when the game exits: while a
 handle is open, the exited game's memory stays allocated.
 
+A plugin that patches FS's code with `kaihen/patch.h` needs FS's process
+handle. It opens `ldr:ro`, sends `kaihenAttachProcess`, gets HEN's session
+with `kaihenOpenHomebrewSession` and calls `henGetFilesystemProcess`.
+Startup gives HEN the handle after the plugins are ready, so the plugin asks
+again after NotInitialized, from a thread of its own or between requests.
+
 ## Optional IPC service
 
 The ordinary `pluginRuntimeInitialize(&ready)` path does not publish a

@@ -56,7 +56,7 @@ plugin, creates an SM proxy session and a clone of the FS root.
 Homebrew programs get a HEN session through RO
 (`kaihenOpenHomebrewSession` in `libkaihen/include/kaihen.h`). Its
 commands are declared in `libkaihen/include/kaihen/protocol.h`, protocol
-version 13:
+version 14:
 
 | Command | Returns |
 |---|---|
@@ -71,6 +71,7 @@ version 13:
 | 24 `GetLayeredFsStatus` | the built-in LayeredFS resident's status |
 | 25 `GetApplicationLaunchStatus` | the application creation hook and the last resume |
 | 26 `GetCurrentGameProcessHandle` | a copy of the current application's retained process handle, when RO has supplied one |
+| 27 `GetFilesystemProcess` | a copy of FS's process handle, for `kaihen/patch.h` |
 
 The FS root is already initialized. libounce installs it as the `fsp-srv`
 override and clones it without sending `SetCurrentProcess`, which would

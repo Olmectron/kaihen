@@ -401,6 +401,9 @@ void HenServer::serveHomebrewCommand(const ReceivedRequest& request, u32 index,
     case HenHomebrewCommand_GetCurrentGameProcessHandle:
         reply.result = getCurrentGameProcessHandle(&reply.copy_handle);
         break;
+    case HenHomebrewCommand_GetFilesystemProcess:
+        reply.result = getFilesystemProcess(&reply.copy_handle);
+        break;
     case HenHomebrewCommand_GetServiceManager:
         // A session of the program's own on the SM proxy, never the master:
         // SM closes a session after a malformed request, and the master
@@ -578,6 +581,18 @@ Result HenServer::getCurrentGameProcessHandle(Handle* out_process) {
         }
     }
     return MAKERESULT(Module_Libnx, LibnxError_NotFound);
+}
+
+/// Returns HEN's FS process handle, so that a plugin or a program can use
+/// RO's FS patch commands (kaihen/patch.h). Every HEN client gets it, as it
+/// gets FS's root and Loader's root. HEN keeps the handle; the IPC reply
+/// makes the caller's COPY.
+Result HenServer::getFilesystemProcess(Handle* out_process) {
+    *out_process = game_.filesystemProcessHandle();
+    if (*out_process == INVALID_HANDLE) {
+        return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    }
+    return 0;
 }
 
 /// Asks the named plugin for a new client session.
