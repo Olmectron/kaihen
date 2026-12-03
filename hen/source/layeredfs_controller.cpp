@@ -78,6 +78,7 @@ void LayeredFsController::closeInstallation() {
 
 void LayeredFsController::setFilesystemRoot(Handle fs_root) {
     fs_root_ = fs_root;
+    UsbImage::setFsRoot(fs_root);  // (nx2 fork, experimental)
 }
 
 void LayeredFsController::setConfig(const KaihenConfig& config) {

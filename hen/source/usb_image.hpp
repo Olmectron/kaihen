@@ -19,6 +19,10 @@ namespace UsbImage {
 /// The SM route HEN opens usb:hs by. Set once at start.
 void setSmProxy(SmProxy* proxy);
 
+/// The FS root that the USB report (/kaihen/layeredfs/usb-status.txt) is
+/// written with, by a thread of its own.
+void setFsRoot(Handle fs_root);
+
 /// True for a path that names a file on the USB drive ("usb:/...").
 bool isUsbPath(const char* path);
 

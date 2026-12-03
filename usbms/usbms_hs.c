@@ -40,7 +40,9 @@
 #define PROFILE_SIZE 0x128
 #define REPORT_SLOT 0x18
 #define WAIT_STATE_NS 2000000000ull
-#define WAIT_XFER_NS 10000000000ull
+/* (5 s: HEN reopens a drive that stopped answering and reads once more,
+ * all within the 15 s FS waits for one read) */
+#define WAIT_XFER_NS 5000000000ull
 #define WAIT_CANCEL_NS 2000000000ull
 
 typedef struct {

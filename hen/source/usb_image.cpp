@@ -9,6 +9,7 @@
 
 #include <kaihen/patch.h>
 
+#include "../../common/sd_writer.hpp"
 #include "../../layeredfs/usb_mailbox.hpp"
 #include "../../usbms/usbms.h"
 #include "log.hpp"
@@ -46,6 +47,19 @@ Thread* g_server_thread = nullptr;
 // Counters for the status line (written by the serving thread only).
 u64 g_requests = 0, g_failures = 0, g_served_bytes = 0, g_busy_ticks = 0;
 Result g_last_error = 0;
+u64 g_worst_ticks = 0;         // the slowest request
+u64 g_box_timeouts = 0;        // FS's count of requests that waited too long
+bool g_box_dead = false;       // FS reads no more
+u64 g_serve_tick = 0;          // when the mailbox was set up
+// Reads that failed and the drive reopened for them (under g_lock).
+u64 g_read_failures = 0, g_recoveries = 0, g_recovered = 0;
+char g_fail_text[128] = {};
+u64 g_fail_offset = 0, g_fail_size = 0, g_fail_tick = 0;
+u32 g_urb = 0, g_urbs = 0;     // the form asked for
+
+Handle g_fs_root = INVALID_HANDLE;
+Thread g_report_thread;
+alignas(0x1000) u8 g_report_stack[0x4000];
 
 /// The last few messages, shown on the USB line of LayeredFS's status file
 /// (this base has no HEN log on the card).
@@ -91,6 +105,7 @@ bool mount(u32 urb_size, u32 urbs) {
     if (g_broken) return false;
     if (!urb_size) urb_size = 0x1000;
     if (!urbs) urbs = 4;
+    g_urb = urb_size, g_urbs = urbs;
     if (!g_opened) {
         if (usbms_open(openService, logLine, 3000)) {
             g_broken = true;
@@ -129,6 +144,8 @@ void serverMain(void*) {
             svcSleepThread(20000000ull);
             continue;
         }
+        g_box_timeouts = box.timeouts;
+        g_box_dead = box.dead != 0;
         if (box.dead) {
             // A request timed out in FS: the resident reads no more.
             svcSleepThread(500000000ull);
@@ -159,12 +176,54 @@ void serverMain(void*) {
         if (!result) g_served_bytes += size;
         last_activity = armGetSystemTick();
         g_busy_ticks += last_activity - start;
+        if (last_activity - start > g_worst_ticks) g_worst_ticks = last_activity - start;
     }
 }
 
 } // namespace
 
 void setSmProxy(SmProxy* proxy) { g_proxy = proxy; }
+
+void setFsRoot(Handle fs_root) { g_fs_root = fs_root; }
+
+namespace {
+
+/// Writes /kaihen/layeredfs/usb-status.txt when something went wrong, and
+/// every half minute while the game reads. A thread of its own: it may wait
+/// on FS, which the serving thread never may.
+void reportMain(void*) {
+    u64 written_failures = ~0ull, written_timeouts = ~0ull, written_requests = 0;
+    bool written_dead = false;
+    u64 last_write = 0;
+    for (;;) {
+        svcSleepThread(2000000000ull);
+        if (g_fs_root == INVALID_HANDLE) continue;
+        const u64 now = armGetSystemTick();
+        const bool news = g_read_failures != written_failures ||
+                          g_box_timeouts != written_timeouts ||
+                          g_box_dead != written_dead;
+        const bool summary = g_requests != written_requests &&
+                             armTicksToNs(now - last_write) >= 30000000000ull;
+        if (!news && !summary) continue;
+        written_failures = g_read_failures, written_timeouts = g_box_timeouts;
+        written_dead = g_box_dead, written_requests = g_requests;
+        last_write = now;
+        static char text[1024];
+        const int head = std::snprintf(text, sizeof(text),
+            "(nx2 fork, experimental) the USB drive, %lu s after HEN first served it\n",
+            g_serve_tick ? armTicksToNs(now - g_serve_tick) / 1000000000 : 0);
+        if (head <= 0) continue;
+        describe(text + head, sizeof(text) - head - 1);
+        size_t length = std::strlen(text);
+        text[length++] = '\n';
+        SdWriter writer;
+        if (R_SUCCEEDED(writer.begin(g_fs_root, "/kaihen/layeredfs/usb-status.txt", length)) &&
+            R_SUCCEEDED(writer.write(text, length)))
+            writer.finish();
+    }
+}
+
+} // namespace
 
 bool isUsbPath(const char* path) {
     return path && path[0] == 'u' && path[1] == 's' && path[2] == 'b' &&
@@ -200,8 +259,38 @@ Result read(u64 offset, void* output, size_t size) {
     // (under the lock: release() may close the image and the drive)
     lock();
     UsbmsImage* file = g_file;
-    const Result rc = !file ? NotReady
-                      : usbms_image_read(file, offset, output, size) ? Failed : 0;
+    Result rc = !file ? NotReady
+                : usbms_image_read(file, offset, output, size) ? Failed : 0;
+    if (rc == Failed) {
+        // A drive that failed a transfer takes no more: close it, open it
+        // again (in the form known to work, 4 KiB x 4), and read once more.
+        g_read_failures++;
+        std::snprintf(g_fail_text, sizeof(g_fail_text), "%s", usbms_error());
+        g_fail_offset = offset, g_fail_size = size, g_fail_tick = armGetSystemTick();
+        char path[sizeof(g_file_path)];
+        std::memcpy(path, g_file_path, sizeof(path));
+        usbms_image_close(g_file);
+        g_file = nullptr, g_file_path[0] = 0;
+        if (g_opened) usbms_close();
+        g_opened = g_mounted = g_broken = false;
+        g_recoveries++;
+        u64 file_size = 0;
+        if (mount(0x1000, 4) &&
+            (g_file = usbms_image_open(path + 4, &file_size)) != nullptr) {
+            std::memcpy(g_file_path, path, sizeof(g_file_path));
+            g_file_size = file_size;
+            if (!usbms_image_read(g_file, offset, output, size)) {
+                rc = 0;
+                g_recovered++;
+            } else {
+                std::snprintf(g_fail_text, sizeof(g_fail_text),
+                              "%s, and again after reopening the drive", usbms_error());
+            }
+        } else {
+            std::snprintf(g_fail_text, sizeof(g_fail_text),
+                          "reopening the drive failed: %s", usbms_error());
+        }
+    }
     mutexUnlock(&g_lock);
     return rc;
 }
@@ -243,6 +332,12 @@ Result serve(Service* ro, Handle fs_process, u64 mailbox) {
     }
     note("usb image: serving FS's mailbox at 0x%lx: 0x%x", mailbox, rc);
     if (R_SUCCEEDED(rc)) g_serving = true;
+    if (R_SUCCEEDED(rc)) {
+        g_serve_tick = armGetSystemTick();
+        if (R_SUCCEEDED(threadCreate(&g_report_thread, reportMain, nullptr, g_report_stack,
+                                     sizeof(g_report_stack), 0x2c, -2)))
+            threadStart(&g_report_thread);
+    }
     return rc;
 }
 
@@ -261,6 +356,20 @@ void describe(char* output, size_t size) {
             info->speed, g_requests, g_failures, g_served_bytes >> 20, busy_ms,
             busy_ms ? (g_served_bytes >> 20) * 1000 / busy_ms : 0);
     }
+    if (length < size)
+        length += std::snprintf(output + length, size - length,
+            "\nUSB reads: of %u x %u bytes, slowest %lu ms; %lu failed in the drive, "
+            "%lu reopened, %lu read on the second try; FS: %lu timed out%s",
+            g_mounted ? usbms_info()->urbs : g_urbs,
+            g_mounted ? usbms_info()->urb_size : g_urb,
+            armTicksToNs(g_worst_ticks) / 1000000, g_read_failures, g_recoveries,
+            g_recovered, g_box_timeouts, g_box_dead ? ", reads no more" : "");
+    if (g_read_failures && length < size)
+        length += std::snprintf(output + length, size - length,
+            "\nUSB last failure: %lu s after the start, 0x%lx bytes at 0x%lx: %s",
+            g_serve_tick && g_fail_tick > g_serve_tick
+                ? armTicksToNs(g_fail_tick - g_serve_tick) / 1000000000 : 0,
+            g_fail_size, g_fail_offset, g_fail_text);
     // the last messages, oldest first
     const unsigned first = g_note_count > 3 ? g_note_count - 3 : 0;
     for (unsigned i = first; i < g_note_count && length < size; i++)
