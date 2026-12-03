@@ -197,11 +197,28 @@ Result open(const char* path, u32 urb_size, u32 urbs, u64* size) {
 }
 
 Result read(u64 offset, void* output, size_t size) {
-    // usbms serialises; the file pointer is only replaced by open(), which
-    // runs while no view of the old image is being prepared.
+    // (under the lock: release() may close the image and the drive)
+    lock();
     UsbmsImage* file = g_file;
-    if (!file) return NotReady;
-    return usbms_image_read(file, offset, output, size) ? Failed : 0;
+    const Result rc = !file ? NotReady
+                      : usbms_image_read(file, offset, output, size) ? Failed : 0;
+    mutexUnlock(&g_lock);
+    return rc;
+}
+
+void release() {
+    lock();
+    const bool had = g_opened;
+    if (g_file) usbms_image_close(g_file);
+    g_file = nullptr, g_file_path[0] = 0, g_file_size = 0;
+    if (g_opened) usbms_close();
+    g_opened = g_mounted = g_broken = false;
+    if (had) {
+        // (the note only: this runs on an SM proxy thread, which writes no file)
+        std::snprintf(g_notes[g_note_count++ % 3], sizeof(g_notes[0]),
+                      "usb image: drive let go (a homebrew program asked for usb:hs)");
+    }
+    mutexUnlock(&g_lock);
 }
 
 Result serve(Service* ro, Handle fs_process, u64 mailbox) {

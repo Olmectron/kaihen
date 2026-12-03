@@ -4,6 +4,8 @@
 #include <cstring>
 #include <new>
 
+#include "usb_image.hpp"
+
 using ounce::sm::Command;
 using ounce::sm::Protocol;
 using ounce::sm::Request;
@@ -156,6 +158,11 @@ bool SmProxy::respond() {
         rc = 0;
         break;
     case Command::GetServiceHandle:
+        // (nx2 fork, experimental) usb:hs gives one session: HEN lets the
+        // drive go for the program (nx2-flow listing the drive), and takes
+        // it again at the next title served from it
+        if (std::strncmp(request.name.name, "usb:hs", sizeof(request.name.name)) == 0)
+            UsbImage::release();
         rc = lookUpService(request.name, &handle);
         break;
     case Command::RegisterService:

@@ -33,6 +33,11 @@ Result read(u64 offset, void* output, size_t size);
 /// Starts answering the resident's mailbox at mailbox (FS heap), once.
 Result serve(Service* ro, Handle fs_process, u64 mailbox);
 
+/// Lets the drive go (its usb:hs session: usb:hs gives one), for a
+/// homebrew program that asks SM for usb:hs. Reads of the image fail
+/// until the next open(), which takes the drive again.
+void release();
+
 /// One line for the status file and the log.
 void describe(char* output, size_t size);
 
