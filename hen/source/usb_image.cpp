@@ -2,6 +2,7 @@
 // (nx2 fork, experimental) usb_image.hpp
 #include "usb_image.hpp"
 
+#include <cstdarg>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -10,7 +11,6 @@
 
 #include "../../layeredfs/usb_mailbox.hpp"
 #include "../../usbms/usbms.h"
-#include "log.hpp"
 #include "sm_proxy.hpp"
 
 namespace UsbImage {
@@ -46,6 +46,19 @@ Thread* g_server_thread = nullptr;
 u64 g_requests = 0, g_failures = 0, g_served_bytes = 0, g_busy_ticks = 0;
 Result g_last_error = 0;
 
+/// The last few messages, shown on the USB line of LayeredFS's status file
+/// (this base has no HEN log on the card).
+char g_notes[3][96] = {};
+unsigned g_note_count = 0;
+
+void note(const char* format, ...) {
+    char* line = g_notes[g_note_count++ % 3];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(line, sizeof(g_notes[0]), format, args);
+    va_end(args);
+}
+
 void lock() {
     if (!g_lock_made) mutexInit(&g_lock), g_lock_made = true;
     mutexLock(&g_lock);
@@ -63,7 +76,7 @@ Result openService(Service* out) {
 /// not wait on anything that may wait on FS.
 void logLine(const char* line) {
     if (g_server_thread && threadGetSelf() == g_server_thread) return;
-    hen::logWrite("%s", line);
+    note("%s", line);
 }
 
 bool mount(u32 urb_size, u32 urbs) {
@@ -79,12 +92,12 @@ bool mount(u32 urb_size, u32 urbs) {
         g_opened = true;
     }
     if (usbms_attach(urb_size, urbs) || usbms_mount()) {
-        hen::logWrite("usb image: %s", usbms_error());
+        note("usb image: %s", usbms_error());
         g_broken = true;
         return false;
     }
     const UsbmsInfo* info = usbms_info();
-    hen::logWrite("usb image: drive %04x:%04x speed %u (bulk %u), %u-byte blocks, "
+    note("usb image: drive %04x:%04x speed %u (bulk %u), %u-byte blocks, "
                   "fs %u, reads of %u x %u", info->vid, info->pid, info->speed,
                   info->in_max_packet, info->block_size, info->fs_type,
                   info->urbs, info->urb_size);
@@ -167,7 +180,7 @@ Result open(const char* path, u32 urb_size, u32 urbs, u64* size) {
                 rc = 0;
             } else {
                 g_file_path[0] = 0;
-                hen::logWrite("usb image: %s: %s", path, usbms_error());
+                note("usb image: %s: %s", path, usbms_error());
             }
         }
     }
@@ -204,24 +217,31 @@ Result serve(Service* ro, Handle fs_process, u64 mailbox) {
         g_server_thread = &g_thread;
         rc = threadStart(&g_thread);
     }
-    hen::logWrite("usb image: serving FS's mailbox at 0x%lx: 0x%x", mailbox, rc);
+    note("usb image: serving FS's mailbox at 0x%lx: 0x%x", mailbox, rc);
     if (R_SUCCEEDED(rc)) g_serving = true;
     return rc;
 }
 
 void describe(char* output, size_t size) {
     if (!size) return;
+    size_t length = 0;
     if (!g_mounted) {
-        std::snprintf(output, size, "USB: %s", g_broken ? usbms_error() : "not used");
-        return;
+        length = std::snprintf(output, size, "USB: %s",
+                               g_broken ? usbms_error() : "not used");
+    } else {
+        const UsbmsInfo* info = usbms_info();
+        const u64 busy_ms = armTicksToNs(g_busy_ticks) / 1000000;
+        length = std::snprintf(output, size,
+            "USB: %s, drive %04x:%04x speed %u, %lu requests, %lu failed, "
+            "%lu MiB in %lu ms (%lu MiB/s)", g_file_path, info->vid, info->pid,
+            info->speed, g_requests, g_failures, g_served_bytes >> 20, busy_ms,
+            busy_ms ? (g_served_bytes >> 20) * 1000 / busy_ms : 0);
     }
-    const UsbmsInfo* info = usbms_info();
-    const u64 busy_ms = armTicksToNs(g_busy_ticks) / 1000000;
-    std::snprintf(output, size,
-                  "USB: %s, drive %04x:%04x speed %u, %lu requests, %lu failed, "
-                  "%lu MiB in %lu ms (%lu MiB/s)", g_file_path, info->vid, info->pid,
-                  info->speed, g_requests, g_failures, g_served_bytes >> 20, busy_ms,
-                  busy_ms ? (g_served_bytes >> 20) * 1000 / busy_ms : 0);
+    // the last messages, oldest first
+    const unsigned first = g_note_count > 3 ? g_note_count - 3 : 0;
+    for (unsigned i = first; i < g_note_count && length < size; i++)
+        length += std::snprintf(output + length, size - length, "\nUSB note: %s",
+                                g_notes[i % 3]);
 }
 
 } // namespace UsbImage

@@ -426,7 +426,7 @@ void LayeredFsController::checkHealth() {
 
 /// Writes one line that says whether mods are on, and if not, why.
 void LayeredFsController::writeStatusFile() const {
-    char text[640];
+    char text[1024];
     const HenLayeredFsStatus& status = status_;
     int length = 0;
     switch (status.phase) {
@@ -466,7 +466,7 @@ void LayeredFsController::writeStatusFile() const {
             // (nx2 fork, experimental) the image on a USB drive
             if (UsbImage::isUsbPath(nx2.image) && length > 0 &&
                 static_cast<size_t>(length) < sizeof(text) - 2) {
-                char usb[240];
+                char usb[600];
                 UsbImage::describe(usb, sizeof(usb));
                 length += std::snprintf(text + length, sizeof(text) - length,
                                         "%s\n", usb);
