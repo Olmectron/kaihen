@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only
  * (nx2 fork, experimental) usb:hs on Switch 2, for one USB mass-storage
- * drive. The service's shape on this system, as observed on the console:
+ * drive. The service's shape on this system, as documented by USB Tool for
+ * Switch 2 (github.com/ignotusbucius/usbtool-ns2), whose notes this follows;
+ * the code here is written anew:
  *
  *   control  ConvertCurrentObjectToDomain on our own session
  *   root  0  OpenClientSession: in raw 0x28 = a 0x20-byte interface filter
