@@ -11,6 +11,7 @@
 
 #include "../../layeredfs/usb_mailbox.hpp"
 #include "../../usbms/usbms.h"
+#include "log.hpp"
 #include "sm_proxy.hpp"
 
 namespace UsbImage {
@@ -52,11 +53,17 @@ char g_notes[3][96] = {};
 unsigned g_note_count = 0;
 
 void note(const char* format, ...) {
-    char* line = g_notes[g_note_count++ % 3];
+    char text[256];
     va_list args;
     va_start(args, format);
-    std::vsnprintf(line, sizeof(g_notes[0]), format, args);
+    std::vsnprintf(text, sizeof(text), format, args);
     va_end(args);
+    char* note_line = g_notes[g_note_count++ % 3];
+    std::memcpy(note_line, text, sizeof(g_notes[0]) - 1);  // cut to fit
+    note_line[sizeof(g_notes[0]) - 1] = 0;
+    // and HEN's log on the card, when [log] sd is on (never called from the
+    // serving thread, which must not wait on FS)
+    hen::logWrite("%s", text);
 }
 
 void lock() {
