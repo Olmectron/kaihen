@@ -63,7 +63,7 @@ alignas(0x1000) u8 g_report_stack[0x4000];
 
 /// The last few messages, shown on the USB line of LayeredFS's status file
 /// (this base has no HEN log on the card).
-char g_notes[3][96] = {};
+char g_notes[3][200] = {};
 unsigned g_note_count = 0;
 
 void note(const char* format, ...) {
@@ -208,7 +208,7 @@ void reportMain(void*) {
         written_failures = g_read_failures, written_timeouts = g_box_timeouts;
         written_dead = g_box_dead, written_requests = g_requests;
         last_write = now;
-        static char text[1024];
+        static char text[1536];
         const int head = std::snprintf(text, sizeof(text),
             "(nx2 fork, experimental) the USB drive, %lu s after HEN first served it\n",
             g_serve_tick ? armTicksToNs(now - g_serve_tick) / 1000000000 : 0);
@@ -316,21 +316,40 @@ Result serve(Service* ro, Handle fs_process, u64 mailbox) {
     g_ro = ro, g_fs_process = fs_process, g_mailbox = mailbox;
     // A fresh mailbox: free, no request; done and request start at one
     // because RO publishes done by compare-and-swap of a non-zero word.
-    UsbMailbox box = {};
+    // (static: RO maps the buffer of a write, and the kernel refuses to map
+    // HEN's main thread stack for it: 0xd401)
+    alignas(0x1000) static UsbMailbox box;
+    alignas(0x1000) static u64 magic;
+    box = {};
     box.request = box.done = 1;
+    unsigned step = 1;
     Result rc = writeHeap(mailbox, &box, sizeof(box));
     if (R_SUCCEEDED(rc)) {
-        const u64 magic = LayeredFs::UsbMailboxMagic;
+        step = 2;
+        magic = LayeredFs::UsbMailboxMagic;
         rc = writeHeap(mailbox + offsetof(UsbMailbox, magic), &magic, sizeof(magic));
     }
-    if (R_SUCCEEDED(rc))
+    if (R_SUCCEEDED(rc)) {
+        step = 3;
         rc = threadCreate(&g_thread, serverMain, nullptr, g_stack, sizeof(g_stack),
                           0x2b, -2);
+    }
     if (R_SUCCEEDED(rc)) {
+        step = 4;
         g_server_thread = &g_thread;
         rc = threadStart(&g_thread);
     }
-    note("usb image: serving FS's mailbox at 0x%lx: 0x%x", mailbox, rc);
+    if (R_FAILED(rc)) {
+        // where the mailbox is, as FS's memory map says
+        MemoryInfo info = {};
+        u32 page = 0;
+        const Result query = svcQueryProcessMemory(&info, &page, fs_process, mailbox);
+        note("usb image: serving FS's mailbox at 0x%lx failed in step %u (1, 2 write, "
+             "3, 4 thread): 0x%x; there: 0x%x type %u perm %u attr %u, 0x%lx+0x%lx",
+             mailbox, step, rc, query, info.type, info.perm, info.attr, info.addr, info.size);
+    } else {
+        note("usb image: serving FS's mailbox at 0x%lx", mailbox);
+    }
     if (R_SUCCEEDED(rc)) g_serving = true;
     if (R_SUCCEEDED(rc)) {
         g_serve_tick = armGetSystemTick();
