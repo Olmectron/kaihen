@@ -16,7 +16,8 @@
 
 #include <strings.h>
 
-// (nx2-usb: the game's RomFS image on a USB drive, named in nx2.ini as usb:/<path>; NULL: the game's own romfs.bin)
+// (a game read from a USB drive, nx2-flow's and nx2-usb's: its RomFS image there, named in nx2.ini as usb:/<path>;
+// NULL: the game's own romfs.bin)
 const char *lfs_usb_image;
 unsigned lfs_usb_urb, lfs_usb_urbs;
 int lfs_unfiltered;  // (nx2-usb: the chosen title is taken whatever its kind)
@@ -626,6 +627,8 @@ uint64_t lfs_host_title(void) {
     return h;
 }
 
+int lfs_hen_reads_usb(void) { return hen_reads_nx2ini() && hen_has("usb image:"); }
+
 int lfs_all_titles(uint64_t *ids, char (*names)[80], int max) {
     if (R_FAILED(nsInitialize())) return -1;
     titles_read();
@@ -848,8 +851,8 @@ static int move_in(u64 folder_id, u64 donor, FlowState *s) {
     const int code = exists(from) || exists(to);
     snprintf(from, sizeof from, "%s/romfs.bin", G->home), snprintf(to, sizeof to, "%s/romfs", G->home);
     const int image = exists(from) || lfs_usb_image, loose = !lfs_usb_image && is_dir(to);
-    if (lfs_usb_image && !hen_reads_nx2ini()) {
-        say("an image on a USB drive needs the nx2 fork's HEN (it reads nx2.ini): nothing moved\n");
+    if (lfs_usb_image && (!hen_reads_nx2ini() || !hen_has("usb image:"))) {
+        say("an image on a USB drive needs the USB build of the nx2 fork's HEN: nothing moved\n");
         snprintf(move_why, sizeof move_why, "an image on a USB drive needs the nx2 fork's HEN (USB build)");
         return -1;
     }

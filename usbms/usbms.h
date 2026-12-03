@@ -42,8 +42,8 @@ typedef struct {
 } UsbmsInfo;
 
 /* Opens usb:hs and waits up to wait_ms for a drive to be offered. Zero, or
- * -1. log may be NULL. Only one usb:hs session per process: a failed open
- * is not retried. */
+ * -1. log may be NULL. One usb:hs session per process: a failed open
+ * is not retried (one closed by usbms_close may be opened again). */
 int usbms_open(UsbmsOpenService open_service, UsbmsLog log, u32 wait_ms);
 
 /* Takes the drive's interface and sets its endpoints up with buffers for a

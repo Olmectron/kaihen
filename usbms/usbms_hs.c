@@ -379,4 +379,5 @@ void hs_close(void) {
     if (serviceIsActive(&g_client)) serviceClose(&g_client);
     serviceClose(&g_root);
     g_open = false;
+    g_open_tried = false;  /* (closed after it worked: it may be opened again) */
 }

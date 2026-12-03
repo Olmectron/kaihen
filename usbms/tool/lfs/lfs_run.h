@@ -97,6 +97,8 @@ int lfs_in_place(void);
 
 /// The titles a game of this kind can run in place of, the game's own installed copy among them when `self` is set: their ids
 /// and names, at most `max`. -1 when the console's list of games can't be read.
+/// Whether the HEN on the card reads a RomFS image from a USB drive (the USB build of the nx2 fork).
+int lfs_hen_reads_usb(void);
 /// (nx2-usb) Every title on the console, unfiltered: ids and names, at most `max`; -1 when the list can't be read.
 int lfs_all_titles(uint64_t* ids, char (*names)[80], int max);
 int lfs_titles(int kind, int aspace, uint64_t game, int self, uint64_t* ids, char (*names)[80], int max);
@@ -112,7 +114,7 @@ typedef struct {
 int lfs_left(LfsLeft* out);
 int lfs_left_fits(const char* home);
 int lfs_left_back(const char* home, char* msg, size_t size);
-/// (nx2-usb) The game's RomFS image on a USB drive, "usb:/<path>", written in nx2.ini with replace = 1 and the read size;
+/// (a game read from a USB drive) The game's RomFS image there, "usb:/<path>", written in nx2.ini with replace = 1 and the read size;
 /// NULL: the game's own romfs.bin or romfs/.
 extern const char* lfs_usb_image;
 extern unsigned lfs_usb_urb, lfs_usb_urbs;
