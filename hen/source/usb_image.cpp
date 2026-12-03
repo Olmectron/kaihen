@@ -29,7 +29,7 @@ bool g_lock_made = false;
 bool g_opened = false;     // usb:hs session open
 bool g_mounted = false;
 bool g_broken = false;     // a failed mount: not tried again until reboot
-UsbmsFile* g_file = nullptr;
+UsbmsImage* g_file = nullptr;
 u64 g_file_size = 0;
 char g_file_path[0x301] = {};
 
@@ -159,8 +159,9 @@ Result open(const char* path, u32 urb_size, u32 urbs, u64* size) {
         if (g_file && std::strcmp(g_file_path, path) == 0) {
             rc = 0;
         } else {
-            if (g_file) usbms_file_close(g_file);
-            g_file = usbms_file_open(path + 4, &g_file_size);
+            if (g_file) usbms_image_close(g_file);
+            // one file, or a folder of parts 00, 01, ... as on the SD card
+            g_file = usbms_image_open(path + 4, &g_file_size);
             if (g_file) {
                 std::snprintf(g_file_path, sizeof(g_file_path), "%s", path);
                 rc = 0;
@@ -178,9 +179,9 @@ Result open(const char* path, u32 urb_size, u32 urbs, u64* size) {
 Result read(u64 offset, void* output, size_t size) {
     // usbms serialises; the file pointer is only replaced by open(), which
     // runs while no view of the old image is being prepared.
-    UsbmsFile* file = g_file;
+    UsbmsImage* file = g_file;
     if (!file) return NotReady;
-    return usbms_file_read(file, offset, output, size) ? Failed : 0;
+    return usbms_image_read(file, offset, output, size) ? Failed : 0;
 }
 
 Result serve(Service* ro, Handle fs_process, u64 mailbox) {

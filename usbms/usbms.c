@@ -380,6 +380,82 @@ void usbms_file_close(UsbmsFile* f) {
     mutexUnlock(&g_lock);
 }
 
+#define MAX_PARTS 64
+
+struct UsbmsImage {
+    u32 count;          /* files open: 1 for an image in one file */
+    bool in_parts;
+    u64 total;
+    u64 start[MAX_PARTS];
+    u64 size[MAX_PARTS];
+    UsbmsFile* file[MAX_PARTS];
+};
+
+UsbmsImage* usbms_image_open(const char* path, u64* size) {
+    UsbmsImage* image = calloc(1, sizeof(*image));
+    if (!image) return NULL;
+    FILINFO info;
+    mutexLock(&g_lock);
+    const bool folder = g_mounted && f_stat(path, &info) == FR_OK && (info.fattrib & AM_DIR);
+    mutexUnlock(&g_lock);
+    image->in_parts = folder;
+    for (u32 k = 0; k < (folder ? MAX_PARTS : 1); k++) {
+        char part[300];
+        if (folder) snprintf(part, sizeof(part), "%s/%02u", path, k);
+        else snprintf(part, sizeof(part), "%s", path);
+        if (folder) {   /* the parts end at the first name that is not there */
+            mutexLock(&g_lock);
+            const bool there = f_stat(part, &info) == FR_OK && !(info.fattrib & AM_DIR);
+            mutexUnlock(&g_lock);
+            if (!there) break;
+        }
+        u64 n = 0;
+        UsbmsFile* f = usbms_file_open(part, &n);
+        if (!f || !n) {
+            usbms_file_close(f);
+            usbms_image_close(image);
+            return NULL;
+        }
+        image->file[k] = f;
+        image->start[k] = image->total;
+        image->size[k] = n;
+        image->total += n;
+        image->count = k + 1;
+    }
+    if (!image->count) {
+        fail("the image folder has no part 00");
+        free(image);
+        return NULL;
+    }
+    if (size) *size = image->total;
+    return image;
+}
+
+int usbms_image_read(UsbmsImage* image, u64 offset, void* out, size_t size) {
+    if (!image || offset > image->total || size > image->total - offset) return -1;
+    u8* to = out;
+    u32 k = 0;
+    while (size) {
+        while (k + 1 < image->count && offset >= image->start[k] + image->size[k]) k++;
+        const u64 inside = offset - image->start[k];
+        const u64 left = image->size[k] - inside;
+        const size_t n = size < left ? size : (size_t)left;
+        if (usbms_file_read(image->file[k], inside, to, n)) return -1;
+        to += n, offset += n, size -= n;
+    }
+    return 0;
+}
+
+void usbms_image_close(UsbmsImage* image) {
+    if (!image) return;
+    for (u32 k = 0; k < MAX_PARTS; k++) usbms_file_close(image->file[k]);
+    free(image);
+}
+
+u32 usbms_image_parts(const UsbmsImage* image) {
+    return image && image->in_parts ? image->count : 0;
+}
+
 int usbms_list(const char* path,
                void (*each)(const char* name, int is_dir, u64 size, void* context),
                void* context) {

@@ -78,6 +78,16 @@ UsbmsFile* usbms_file_open(const char* path, u64* size);
 int usbms_file_read(UsbmsFile* file, u64 offset, void* out, size_t size);
 void usbms_file_close(UsbmsFile* file);
 
+/* An image: one file, or a folder of that name holding its parts 00, 01,
+ * ... (two digits, up to 64, each at least one byte, in order; the first
+ * missing name ends them), as kaiHEN reads romfs.bin on the SD card. */
+typedef struct UsbmsImage UsbmsImage;
+UsbmsImage* usbms_image_open(const char* path, u64* size);
+int usbms_image_read(UsbmsImage* image, u64 offset, void* out, size_t size);
+void usbms_image_close(UsbmsImage* image);
+/* The number of parts: 0 for one file. */
+u32 usbms_image_parts(const UsbmsImage* image);
+
 /* Directory listing: calls each(name, is_dir, size, context) per entry.
  * Returns the number of entries, or -1. */
 int usbms_list(const char* path,

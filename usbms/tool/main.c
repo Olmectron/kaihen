@@ -38,6 +38,7 @@ typedef struct {
 typedef struct {
     char path[300];     /* on the drive, from its root */
     u64 size;
+    bool parts;         /* a folder of parts 00, 01, ... */
 } Image;
 
 static Title g_titles[MAX_TITLES];
@@ -137,7 +138,13 @@ static void found(const char* name, int is_dir, u64 size, void* context) {
     Walk* w = context;
     char path[300];
     snprintf(path, sizeof(path), "%s/%s", w->base, name);
-    if (is_dir) {
+    if (is_dir && !strcmp(name, "romfs.bin") && g_image_count < MAX_IMAGES) {
+        /* measured after the listing: usbms_list holds the drive's lock */
+        Image* i = &g_images[g_image_count++];
+        snprintf(i->path, sizeof(i->path), "%s", path);
+        i->parts = true;
+        i->size = 0;
+    } else if (is_dir) {
         if (w->depth < 3 && g_subdir_count < 64 && name[0] != '.' &&
             strcmp(name, "System Volume Information"))
             snprintf(g_subdirs[g_subdir_count++], sizeof(g_subdirs[0]), "%s", path);
@@ -145,6 +152,7 @@ static void found(const char* name, int is_dir, u64 size, void* context) {
         Image* i = &g_images[g_image_count++];
         snprintf(i->path, sizeof(i->path), "%s", path);
         i->size = size;
+        i->parts = false;
     }
 }
 
@@ -160,6 +168,18 @@ static void scan_images(void) {
         level_count = g_subdir_count;
         for (int k = 0; k < level_count; k++) memcpy(level[k], g_subdirs[k], sizeof(level[0]));
     }
+    /* the images in parts: their size, or dropped when they have no 00 */
+    int kept = 0;
+    for (int k = 0; k < g_image_count; k++) {
+        Image* i = &g_images[k];
+        if (i->parts) {
+            UsbmsImage* image = usbms_image_open(i->path, &i->size);
+            usbms_image_close(image);
+            if (!image) continue;
+        }
+        g_images[kept++] = *i;
+    }
+    g_image_count = kept;
     if (g_image_pick >= g_image_count) g_image_pick = 0;
 }
 
@@ -250,11 +270,11 @@ static void link_selected(void) {
     Title* t = &g_titles[g_title_pick];
     Image* i = &g_images[g_image_pick];
     u64 size = 0;
-    UsbmsFile* f = usbms_file_open(i->path, &size);
+    UsbmsImage* f = usbms_image_open(i->path, &size);
     u8 header[0x50];
-    const bool ok = f && size >= sizeof(header) && !usbms_file_read(f, 0, header, sizeof(header)) &&
+    const bool ok = f && size >= sizeof(header) && !usbms_image_read(f, 0, header, sizeof(header)) &&
                     romfs_header_fits(header, size);
-    usbms_file_close(f);
+    usbms_image_close(f);
     if (!ok) {
         note("%s is not a whole RomFS image (its header does not fit its size): not linked.", i->path);
         return;
@@ -371,8 +391,8 @@ static void draw(PrintConsole* con, bool experimental) {
     printf("\nromfs.bin on the drive (Left/Right):\n");
     if (!g_image_count) printf("   none found (root and three folders down)\n");
     for (int k = 0; k < g_image_count; k++)
-        printf(" %s %s  %llu MB\n", k == g_image_pick ? ">" : " ", g_images[k].path,
-               (unsigned long long)(g_images[k].size >> 20));
+        printf(" %s %s  %llu MB%s\n", k == g_image_pick ? ">" : " ", g_images[k].path,
+               (unsigned long long)(g_images[k].size >> 20), g_images[k].parts ? " (in parts)" : "");
     printf("\nA link the title to the image   X put the SD image back   Y speed test   + exit\n\n");
     printf("%s\n", g_message);
     consoleUpdate(con);
