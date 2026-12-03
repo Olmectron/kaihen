@@ -10,6 +10,7 @@
 #include "layeredfs_install_plan.hpp"
 #include "../../layeredfs/romfs_compose.hpp"
 #include "../../layeredfs/romfs_image.hpp"
+#include "usb_image.hpp"
 #include "../../layeredfs/romfs_list.hpp"
 #include "../../layeredfs/storage_bindings.hpp"
 
@@ -66,6 +67,12 @@ class ImageSource {
     static int readPart(void* context, size_t part, u64 part_offset,
                         void* output, size_t size) {
         auto* self = static_cast<ImageSource*>(context);
+        // (nx2 fork, experimental) the image on a USB drive: one file
+        if (!self->layer_ && self->onUsb()) {
+            self->last_result_ = part ? ShortRead
+                : UsbImage::read(part_offset, output, size);
+            return R_FAILED(self->last_result_) ? 1 : 0;
+        }
         if (!self->open_ || self->open_part_ != part) {
             self->close();
             // (nx2 fork) the second image, romfs.layer.bin: one file
@@ -85,6 +92,12 @@ class ImageSource {
     void close() {
         if (open_) fsFileClose(&file_);
         open_ = false;
+    }
+
+    bool onUsb() const {
+        char path[LayeredFs::SdTreePathCapacity] = {};
+        return formatLayeredFsRomfsImagePath(program_id_, path) &&
+               UsbImage::isUsbPath(path);
     }
 
     LayeredFsInstallation& installation_;

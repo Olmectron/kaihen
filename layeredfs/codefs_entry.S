@@ -142,3 +142,6 @@ layeredfsFsBlockRelease: .quad 0
 /* FS's block manager object, the first argument of the two above. */
 .global layeredfsFsBlockManager
 layeredfsFsBlockManager: .quad 0
+/* (nx2 fork) The USB image's mailbox in FS's heap (usb_mailbox.hpp). */
+.global layeredfsUsbMailbox
+layeredfsUsbMailbox: .quad 0

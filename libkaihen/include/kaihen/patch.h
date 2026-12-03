@@ -169,6 +169,32 @@ NX_INLINE Result ouncehenReplaceFsHeap(Service* ro, Handle fs_process,
 }
 
 /**
+ * @brief (nx2 fork) Writes bytes into an FS-owned heap allocation.
+ * @param size Number of bytes, at most 4 MiB and within one heap region.
+ * @note For the USB image's window (layeredfs/usb_mailbox.hpp): no compare,
+ *       so only for memory the resident reads after HEN completes a request.
+ */
+NX_INLINE Result ouncehenWriteFsHeap(Service* ro, Handle fs_process,
+                                     u64 address, const void* input,
+                                     size_t size) {
+    if (!ro || !input || !size || size > 0x400000)
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    OuncehenCodePatchRange range = {0};
+    Result rc = svcGetProcessId(&range.process_id, fs_process);
+    if (R_FAILED(rc))
+        return rc;
+    range.address = address;
+    range.size = size;
+    return serviceDispatchIn(ro, OuncehenRoWriteFsHeapCommand, range,
+        .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_In |
+                         SfBufferAttr_HipcMapTransferAllowsNonSecure},
+        .buffers = {{input, size}},
+        .in_num_handles = 1,
+        .in_handles = {fs_process},
+    );
+}
+
+/**
  * @brief Atomically publishes a new immutable FS-resident context.
  * @param fs_process Borrowed FS process handle.
  * @param address Aligned pointer cell in FS-owned heap memory.

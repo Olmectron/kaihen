@@ -22,6 +22,9 @@ OBJECTS += $(OUT)/fs_image.o $(OUT)/fs_plan.o $(OUT)/fs_sd_capture.o \
            $(OUT)/overlay_map.o \
            $(OUT)/resident_adapter.o $(OUT)/resident_image.o \
            $(OUT)/romfs_path.o
+# (nx2 fork, experimental) usbms: a USB drive, read only (../usbms).
+USBMS := ../usbms
+OBJECTS += $(OUT)/usbms.o $(OUT)/usbms_hs.o $(OUT)/ff.o $(OUT)/ffunicode.o
 # The resident images that HEN embeds. Each describes itself with the table
 # at its start (resident_image.hpp); the LayeredFS Makefile builds both.
 LAYEREDFS_IMAGES := $(LAYEREDFS)/build/builtin-tail.bin \
@@ -56,6 +59,17 @@ $(OUT)/%.o: $(LAYEREDFS)/%.cpp | $(OUT)
 $(OUT)/romfs_path.o: $(LAYEREDFS)/romfs_path.c | $(OUT)
 	$(PREFIX)gcc $(ARCH) -std=c11 -O2 -Wall -Wextra -Werror -MMD -MP \
 	    -c $< -o $@
+
+USBMS_CFLAGS := $(ARCH) -std=gnu11 -O2 -Wall -MMD -MP -ffunction-sections \
+    -fdata-sections -D__SWITCH__ -D__SWITCH2__ -I$(LIBOUNCE)/include \
+    -I$(DEVKITPRO)/libnx/include -I$(USBMS)
+
+$(OUT)/usbms.o $(OUT)/usbms_hs.o: $(OUT)/%.o: $(USBMS)/%.c | $(OUT)
+	$(PREFIX)gcc $(USBMS_CFLAGS) -Wextra -Werror -c $< -o $@
+
+# FatFs as ChaN wrote it: its own warnings are not ours to fix.
+$(OUT)/ff.o $(OUT)/ffunicode.o: $(OUT)/%.o: $(USBMS)/fatfs/%.c | $(OUT)
+	$(PREFIX)gcc $(USBMS_CFLAGS) -w -c $< -o $@
 
 # Runs the LayeredFS build once per make. It leaves an output's timestamp
 # unchanged when the output is current.

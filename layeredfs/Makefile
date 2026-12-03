@@ -346,6 +346,10 @@ build/builtin-resident-adapter.o: resident_adapter.cpp \
 	$(A64_PREFIX)g++ $(A64_RESIDENT_FLAGS) -DLAYEREDFS_VERSIONED \
 	    -DLAYEREDFS_BUILTIN -c $< -o $@
 
+# (nx2 fork) small: the resident's code pages are nearly full
+build/builtin-romfs_usb_source.o: romfs_usb_source.cpp usb_mailbox.hpp | build
+	$(A64_PREFIX)g++ $(A64_RESIDENT_SMALL_FLAGS) -c $< -o $@
+
 build/builtin-%.o: %.cpp | build
 	$(A64_PREFIX)g++ $(A64_RESIDENT_FLAGS) -c $< -o $@
 
@@ -378,7 +382,7 @@ build/builtin-resident.elf: build/builtin-resident-header.o \
                             build/codefs-bindings.a64.o \
                             build/codefs-directory-view.a64.o \
                             build/codefs-runtime.a64.o \
-                            build/builtin-romfs_path_source.o \
+                            build/builtin-romfs_path_source.o                             build/builtin-romfs_usb_source.o \
                             build/codefs-nso.a64.o \
                             build/codefs-ips.a64.o \
                             build/codefs-ips-runtime.a64.o \

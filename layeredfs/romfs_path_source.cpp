@@ -14,6 +14,9 @@ extern uintptr_t layeredfsFsFileRead __attribute__((visibility("hidden")));
 extern uintptr_t layeredfsFsFileRelease __attribute__((visibility("hidden")));
 extern uintptr_t layeredfsCodeFsOpenFileOriginal
     __attribute__((visibility("hidden")));
+// (nx2 fork) romfs_usb_source.cpp
+uint32_t layeredfsReadUsbSource(uint64_t image_offset, void* destination,
+                                uint64_t size);
 }
 
 namespace {
@@ -38,6 +41,16 @@ extern "C" uint32_t layeredfsReadPathSource(void* source, uint64_t offset,
                                             void* destination, uint64_t size) {
     using namespace LayeredFs;
     const auto* path_source = static_cast<const PathSource*>(source);
+    // (nx2 fork) the image on a USB drive, through HEN (usb_mailbox.hpp)
+    if (path_source && path_source->directory &&
+        path_source->directory[0] == 'u' && path_source->directory[1] == 's' &&
+        path_source->directory[2] == 'b' && path_source->directory[3] == ':') {
+        if ((!destination && size) || offset > path_source->size ||
+            size > path_source->size - offset)
+            return InvalidSource;
+        return layeredfsReadUsbSource(path_source->base_offset + offset,
+                                      destination, size);
+    }
     if (!path_source || !path_source->directory || (!destination && size) ||
         offset > path_source->size || size > path_source->size - offset ||
         !layeredfsSdFilesystem || !layeredfsFsFileRead ||

@@ -9,6 +9,7 @@
 #include "layeredfs_snapshot.hpp"
 #include "layeredfs_view_prep.hpp"
 #include "nx2_paths.hpp"
+#include "usb_image.hpp"
 #include "layeredfs_program_context.hpp"
 #include "../../common/result.hpp"
 #include "../../common/ro_dmnt.h"
@@ -61,7 +62,9 @@ struct OverlayPreparationResources {
 } // namespace
 
 LayeredFsController::LayeredFsController(GameArm& game, SmProxy& sm_proxy)
-    : game_(game), sm_proxy_(sm_proxy) {}
+    : game_(game), sm_proxy_(sm_proxy) {
+    UsbImage::setSmProxy(&sm_proxy);  // (nx2 fork, experimental)
+}
 
 LayeredFsController::~LayeredFsController() {
     closeInstallation();
@@ -423,7 +426,7 @@ void LayeredFsController::checkHealth() {
 
 /// Writes one line that says whether mods are on, and if not, why.
 void LayeredFsController::writeStatusFile() const {
-    char text[384];
+    char text[640];
     const HenLayeredFsStatus& status = status_;
     int length = 0;
     switch (status.phase) {
@@ -460,6 +463,16 @@ void LayeredFsController::writeStatusFile() const {
                 image,
                 last_image_replaces_ ? ", replacing the game's RomFS" : "",
                 paths);
+            // (nx2 fork, experimental) the image on a USB drive
+            if (UsbImage::isUsbPath(nx2.image) && length > 0 &&
+                static_cast<size_t>(length) < sizeof(text) - 2) {
+                char usb[240];
+                UsbImage::describe(usb, sizeof(usb));
+                length += std::snprintf(text + length, sizeof(text) - length,
+                                        "%s\n", usb);
+                if (static_cast<size_t>(length) >= sizeof(text))
+                    length = sizeof(text) - 1;
+            }
         }
         break;
     case HenLayeredFsPhase_Unsafe:

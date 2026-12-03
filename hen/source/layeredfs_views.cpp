@@ -8,6 +8,7 @@
 #include "layeredfs_heap_layout.hpp"
 #include "layeredfs_snapshot.hpp"
 #include "nx2_paths.hpp"
+#include "usb_image.hpp"
 #include "../../layeredfs/resident_package.hpp"
 
 using namespace LayeredFsHeapLayout;
@@ -74,8 +75,22 @@ bool LayeredFsInstallation::describeRomfsImage(
     char path[LayeredFs::SdTreePathCapacity] = {};
     FsDirEntryType type = FsDirEntryType_Dir;
     if (!layout || !forwarding_active_ || !serviceIsActive(&sd_.s) ||
-        !formatLayeredFsRomfsImagePath(program_id, path) ||
-        R_FAILED(fsFsGetEntryType(&sd_, path, &type)))
+        !formatLayeredFsRomfsImagePath(program_id, path))
+        return false;
+    // (nx2 fork, experimental) an image on a USB drive: nx2.ini's
+    // image = usb:/..., one file, served through the mailbox
+    if (UsbImage::isUsbPath(path)) {
+        const Nx2Paths::Config* config = Nx2Paths::forTitle(program_id);
+        u64 size = 0;
+        *layout = {};
+        if (R_FAILED(UsbImage::open(path, config ? config->usb_urb : 0,
+                                    config ? config->usb_urbs : 0, &size)) ||
+            R_FAILED(UsbImage::serve(ro_, fs_process_,
+                                     plan_.heap_source + UsbMailboxOffset)))
+            return false;
+        return LayeredFs::setRomfsImageFile(layout, size);
+    }
+    if (R_FAILED(fsFsGetEntryType(&sd_, path, &type)))
         return false;
 
     *layout = {};
@@ -225,7 +240,8 @@ Result LayeredFsInstallation::publishLooseSnapshot(
     const size_t table_size = LayeredFs::overlayTableSize(mount_count);
     u64 table_address = 0;
     u64 next_address = 0;
-    const u64 region_end = plan_.heap_source + HeapExpansion;
+    // (nx2 fork) the USB mailbox takes the region's end
+    const u64 region_end = plan_.heap_source + VersionEndOffset;
     if (!table_size ||
         snapshot->remote_address > region_end ||
         snapshot->byte_count > region_end - snapshot->remote_address ||

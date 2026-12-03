@@ -11,6 +11,10 @@
 //   dir = /nx2/game/mods/A/romfs       ; loose files, instead of romfs/;
 //   dir = /nx2/game/mods/B/romfs       ; several, the later ones win
 //
+// (experimental) image = usb:/games/x/romfs.bin reads the image from a USB
+// drive (FAT32 or exFAT, the first partition), through HEN; usb_urb and
+// usb_urbs set the form of each USB read (4096 x 4 when left out).
+//
 // A title folder without nx2.ini behaves as in stock kaiHEN. Paths start at
 // the SD card's root ("sdmc:" may be written before them).
 #pragma once
@@ -33,6 +37,9 @@ struct Config {
     char image[LayeredFs::SdTreePathCapacity] = {};
     char layer[LayeredFs::SdTreePathCapacity] = {};
     char dirs[MaxDirs][LayeredFs::SdTreePathCapacity] = {};
+    /// (experimental) usb_urb, usb_urbs: the USB read form; 0 = default.
+    u32 usb_urb = 0;
+    u32 usb_urbs = 0;
     /// [saves] dir, read for tools; HEN doesn't use it yet.
     char saves[LayeredFs::SdTreePathCapacity] = {};
     /// Lines that were not understood, for the status file.

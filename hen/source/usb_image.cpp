@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// (nx2 fork, experimental) usb_image.hpp
+#include "usb_image.hpp"
+
+#include <cstddef>
+#include <cstdio>
+#include <cstring>
+
+#include <kaihen/patch.h>
+
+#include "../../layeredfs/usb_mailbox.hpp"
+#include "../../usbms/usbms.h"
+#include "log.hpp"
+#include "sm_proxy.hpp"
+
+namespace UsbImage {
+namespace {
+
+using LayeredFs::UsbMailbox;
+
+constexpr Result Failed = MAKERESULT(Module_Libnx, LibnxError_IoError);
+constexpr Result NotReady = MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+/// What the resident hands the game for a read HEN could not do.
+constexpr u64 ReadFailed = 0x2ee202;
+
+SmProxy* g_proxy = nullptr;
+Mutex g_lock;
+bool g_lock_made = false;
+bool g_opened = false;     // usb:hs session open
+bool g_mounted = false;
+bool g_broken = false;     // a failed mount: not tried again until reboot
+UsbmsFile* g_file = nullptr;
+u64 g_file_size = 0;
+char g_file_path[0x301] = {};
+
+Thread g_thread;
+bool g_serving = false;
+Service* g_ro = nullptr;
+Handle g_fs_process = INVALID_HANDLE;
+u64 g_mailbox = 0;
+alignas(0x1000) u8 g_stack[0x8000];
+alignas(0x1000) u8 g_window[LayeredFs::UsbWindowSize];
+Thread* g_server_thread = nullptr;
+
+// Counters for the status line (written by the serving thread only).
+u64 g_requests = 0, g_failures = 0, g_served_bytes = 0, g_busy_ticks = 0;
+Result g_last_error = 0;
+
+void lock() {
+    if (!g_lock_made) mutexInit(&g_lock), g_lock_made = true;
+    mutexLock(&g_lock);
+}
+
+Result openService(Service* out) {
+    if (!g_proxy) return NotReady;
+    Handle handle = INVALID_HANDLE;
+    const Result rc = g_proxy->openService("usb:hs", &handle);
+    if (R_SUCCEEDED(rc)) serviceCreate(out, handle);
+    return rc;
+}
+
+/// usbms's log: to HEN's log, but never from the serving thread, which must
+/// not wait on anything that may wait on FS.
+void logLine(const char* line) {
+    if (g_server_thread && threadGetSelf() == g_server_thread) return;
+    hen::logWrite("%s", line);
+}
+
+bool mount(u32 urb_size, u32 urbs) {
+    if (g_mounted) return true;
+    if (g_broken) return false;
+    if (!urb_size) urb_size = 0x1000;
+    if (!urbs) urbs = 4;
+    if (!g_opened) {
+        if (usbms_open(openService, logLine, 3000)) {
+            g_broken = true;
+            return false;
+        }
+        g_opened = true;
+    }
+    if (usbms_attach(urb_size, urbs) || usbms_mount()) {
+        hen::logWrite("usb image: %s", usbms_error());
+        g_broken = true;
+        return false;
+    }
+    const UsbmsInfo* info = usbms_info();
+    hen::logWrite("usb image: drive %04x:%04x speed %u (bulk %u), %u-byte blocks, "
+                  "fs %u, reads of %u x %u", info->vid, info->pid, info->speed,
+                  info->in_max_packet, info->block_size, info->fs_type,
+                  info->urbs, info->urb_size);
+    g_mounted = true;
+    return true;
+}
+
+Result readHeap(void* out, u64 address, size_t size) {
+    return ouncehenReadFsHeap(g_ro, g_fs_process, address, out, size);
+}
+
+Result writeHeap(u64 address, const void* bytes, size_t size) {
+    return ouncehenWriteFsHeap(g_ro, g_fs_process, address, bytes, size);
+}
+
+void serverMain(void*) {
+    const u64 window = g_mailbox + LayeredFs::UsbMailboxSize;
+    u64 last_activity = armGetSystemTick();
+    for (;;) {
+        UsbMailbox box = {};
+        if (R_FAILED(readHeap(&box, g_mailbox, sizeof(box)))) {
+            svcSleepThread(20000000ull);
+            continue;
+        }
+        if (box.dead) {
+            // A request timed out in FS: the resident reads no more.
+            svcSleepThread(500000000ull);
+            continue;
+        }
+        if (box.request == box.done) {
+            const u64 idle = armTicksToNs(armGetSystemTick() - last_activity);
+            svcSleepThread(idle < 3000000000ull ? 30000ull : 2000000ull);
+            continue;
+        }
+        const u64 start = armGetSystemTick();
+        u64 result = 0;
+        const size_t size = box.size;
+        if (!size || size > sizeof(g_window) ||
+            R_FAILED(read(box.offset, g_window, size))) {
+            result = ReadFailed;
+            g_failures++;
+        } else if (R_FAILED(g_last_error = writeHeap(window, g_window, size))) {
+            result = ReadFailed;
+            g_failures++;
+        }
+        writeHeap(g_mailbox + offsetof(UsbMailbox, result), &result, sizeof(result));
+        // The resident waits for done to reach its request.
+        ouncehenPublishFsContext(g_ro, g_fs_process,
+                                 g_mailbox + offsetof(UsbMailbox, done),
+                                 box.done, box.request);
+        g_requests++;
+        if (!result) g_served_bytes += size;
+        last_activity = armGetSystemTick();
+        g_busy_ticks += last_activity - start;
+    }
+}
+
+} // namespace
+
+void setSmProxy(SmProxy* proxy) { g_proxy = proxy; }
+
+bool isUsbPath(const char* path) {
+    return path && path[0] == 'u' && path[1] == 's' && path[2] == 'b' &&
+           path[3] == ':';
+}
+
+Result open(const char* path, u32 urb_size, u32 urbs, u64* size) {
+    if (!isUsbPath(path) || !size) return Failed;
+    lock();
+    Result rc = Failed;
+    if (mount(urb_size, urbs)) {
+        if (g_file && std::strcmp(g_file_path, path) == 0) {
+            rc = 0;
+        } else {
+            if (g_file) usbms_file_close(g_file);
+            g_file = usbms_file_open(path + 4, &g_file_size);
+            if (g_file) {
+                std::snprintf(g_file_path, sizeof(g_file_path), "%s", path);
+                rc = 0;
+            } else {
+                g_file_path[0] = 0;
+                hen::logWrite("usb image: %s: %s", path, usbms_error());
+            }
+        }
+    }
+    if (R_SUCCEEDED(rc)) *size = g_file_size;
+    mutexUnlock(&g_lock);
+    return rc;
+}
+
+Result read(u64 offset, void* output, size_t size) {
+    // usbms serialises; the file pointer is only replaced by open(), which
+    // runs while no view of the old image is being prepared.
+    UsbmsFile* file = g_file;
+    if (!file) return NotReady;
+    return usbms_file_read(file, offset, output, size) ? Failed : 0;
+}
+
+Result serve(Service* ro, Handle fs_process, u64 mailbox) {
+    if (g_serving) return mailbox == g_mailbox ? 0 : Failed;
+    if (!ro || fs_process == INVALID_HANDLE || !mailbox) return Failed;
+    g_ro = ro, g_fs_process = fs_process, g_mailbox = mailbox;
+    // A fresh mailbox: free, no request; done and request start at one
+    // because RO publishes done by compare-and-swap of a non-zero word.
+    UsbMailbox box = {};
+    box.request = box.done = 1;
+    Result rc = writeHeap(mailbox, &box, sizeof(box));
+    if (R_SUCCEEDED(rc)) {
+        const u64 magic = LayeredFs::UsbMailboxMagic;
+        rc = writeHeap(mailbox + offsetof(UsbMailbox, magic), &magic, sizeof(magic));
+    }
+    if (R_SUCCEEDED(rc))
+        rc = threadCreate(&g_thread, serverMain, nullptr, g_stack, sizeof(g_stack),
+                          0x2b, -2);
+    if (R_SUCCEEDED(rc)) {
+        g_server_thread = &g_thread;
+        rc = threadStart(&g_thread);
+    }
+    hen::logWrite("usb image: serving FS's mailbox at 0x%lx: 0x%x", mailbox, rc);
+    if (R_SUCCEEDED(rc)) g_serving = true;
+    return rc;
+}
+
+void describe(char* output, size_t size) {
+    if (!size) return;
+    if (!g_mounted) {
+        std::snprintf(output, size, "USB: %s", g_broken ? usbms_error() : "not used");
+        return;
+    }
+    const UsbmsInfo* info = usbms_info();
+    const u64 busy_ms = armTicksToNs(g_busy_ticks) / 1000000;
+    std::snprintf(output, size,
+                  "USB: %s, drive %04x:%04x speed %u, %lu requests, %lu failed, "
+                  "%lu MiB in %lu ms (%lu MiB/s)", g_file_path, info->vid, info->pid,
+                  info->speed, g_requests, g_failures, g_served_bytes >> 20, busy_ms,
+                  busy_ms ? (g_served_bytes >> 20) * 1000 / busy_ms : 0);
+}
+
+} // namespace UsbImage

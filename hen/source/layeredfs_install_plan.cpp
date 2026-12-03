@@ -317,6 +317,8 @@ bool LayeredFsInstallation::fillResidentSlots(u8* image,
         {ResidentSlot::FsBlockAllocate, text_base + fs.block_allocate},
         {ResidentSlot::FsBlockRelease, text_base + fs.block_release},
         {ResidentSlot::FsBlockManager, text_base + fs.block_manager},
+        // (nx2 fork, experimental) usb_mailbox.hpp
+        {ResidentSlot::UsbMailbox, plan_.heap_source + UsbMailboxOffset},
     };
     for (const SlotValue& entry : values) {
         if (!entry.value ||

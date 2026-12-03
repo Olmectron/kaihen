@@ -38,9 +38,15 @@ bool equals(const char* begin, const char* end, const char* word) {
 bool copyPath(const char* begin, const char* end,
               char (&output)[LayeredFs::SdTreePathCapacity]) {
     if (end - begin >= 5 && equals(begin, begin + 5, "sdmc:")) begin += 5;
+    // (nx2 fork, experimental) "usb:/..." is a file on a USB drive, kept
+    // with its prefix: only the image reads it (usb_image.hpp).
+    size_t prefix = 0;
+    if (end - begin >= 4 && equals(begin, begin + 4, "usb:")) prefix = 4;
     const size_t length = static_cast<size_t>(end - begin);
-    if (!length || *begin != '/' || length >= sizeof(output)) return false;
-    for (size_t i = 0; i < length; i++) {
+    if (length <= prefix || begin[prefix] != '/' || length >= sizeof(output))
+        return false;
+    if (prefix) std::memcpy(output, "usb:", 4);
+    for (size_t i = prefix; i < length; i++) {
         const char c = begin[i];
         if (c == '\\' || c == ':' || c == '\0') return false;
         if (c == '/' && i + 1 < length && begin[i + 1] == '/') return false;
@@ -51,7 +57,7 @@ bool copyPath(const char* begin, const char* end,
                 return false;
         }
     }
-    std::memcpy(output, begin, length);
+    std::memcpy(output + prefix, begin + prefix, length - prefix);
     // A folder named with a trailing '/' is taken without it.
     size_t used = length;
     while (used > 1 && output[used - 1] == '/') used--;
@@ -117,6 +123,19 @@ void parse(const char* text, size_t size, Config* config) {
                 understood = value_end - value == 1 &&
                              (*value == '0' || *value == '1');
                 if (understood) config->replace = *value == '1';
+            } else if (equals(key, key_end, "usb_urb") ||
+                       equals(key, key_end, "usb_urbs")) {
+                // (experimental) a decimal number
+                u32 number = 0;
+                understood = value < value_end && value_end - value <= 6;
+                for (const char* c = value; understood && c < value_end; c++) {
+                    if (*c < '0' || *c > '9') understood = false;
+                    else number = number * 10 + static_cast<u32>(*c - '0');
+                }
+                if (understood) {
+                    if (key_end - key == 7) config->usb_urb = number;
+                    else config->usb_urbs = number;
+                }
             } else if (equals(key, key_end, "dir")) {
                 understood = config->dir_count < MaxDirs &&
                     copyPath(value, value_end,

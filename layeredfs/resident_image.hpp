@@ -72,6 +72,8 @@ enum class ResidentSlot : std::uint32_t {
     FsBlockAllocate,
     FsBlockRelease,
     FsBlockManager,
+    /// (nx2 fork) usb_mailbox.hpp
+    UsbMailbox,
     Count,
 };
 

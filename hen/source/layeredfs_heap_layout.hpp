@@ -6,6 +6,7 @@
 #include "../../layeredfs/storage_bindings.hpp"
 #include "../../layeredfs/codefs_bindings.hpp"
 #include "../../layeredfs/romfs_mount_bindings.hpp"
+#include "../../layeredfs/usb_mailbox.hpp"
 
 /// The region that LayeredFsInstallation adds to FS's heap, shared by its
 /// installation (layeredfs_install_plan.cpp) and view (layeredfs_views.cpp)
@@ -36,6 +37,12 @@ inline constexpr u64 RomfsBindingsOffset =
 inline constexpr u64 VersionStartOffset =
     (RomfsBindingsOffset + sizeof(LayeredFs::RomfsMountBindingTable) +
      0xfff) & ~u64(0xfff);
+/// (nx2 fork, experimental) The USB image's mailbox and window, at the
+/// region's end; views stop before it (VersionEndOffset).
+inline constexpr u64 UsbMailboxOffset = HeapExpansion - LayeredFs::UsbReserveSize;
+inline constexpr u64 VersionEndOffset = UsbMailboxOffset;
+static_assert(VersionStartOffset < VersionEndOffset);
+
 /// The resident root's offset within the page at DataOffset.
 inline constexpr u64 VersionRootOffset = 0xf60;
 
