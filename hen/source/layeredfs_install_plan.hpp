@@ -19,6 +19,9 @@ struct LayeredFsInstallPlan {
     LayeredFs::TailAddresses tail;
     u64 heap_source;
     u64 executable_destination;
+    /// (nx2 fork, experimental) where the USB mailbox's pages get mapped
+    /// as data, on the first USB title (UsbImage::serve).
+    u64 usb_destination;
     u64 probe_control;
     u64 expected_heap_size;
     u64 codefs_binding_table;

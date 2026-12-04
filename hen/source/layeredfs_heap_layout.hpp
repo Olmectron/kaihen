@@ -41,6 +41,10 @@ inline constexpr u64 VersionStartOffset =
 /// region's end; views stop before it (VersionEndOffset).
 inline constexpr u64 UsbMailboxOffset = HeapExpansion - LayeredFs::UsbReserveSize;
 inline constexpr u64 VersionEndOffset = UsbMailboxOffset;
+/// (nx2 fork, experimental) RO maps those pages as data after the resident's
+/// code, this far from it (LayeredFsInstallPlan::usb_destination): the
+/// address the resident and HEN use the mailbox at.
+inline constexpr u64 UsbMappingGap = 0x10000;
 static_assert(VersionStartOffset < VersionEndOffset);
 
 /// The resident root's offset within the page at DataOffset.

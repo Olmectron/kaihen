@@ -172,13 +172,18 @@ Result LayeredFsInstallation::prepare(Service* ro, Handle fs_process,
     }
     const u64 future_heap_end = source + HeapExpansion;
     prepare_step_ = LayeredFsPrepareStep::ChooseCodeDestination;
+    // (nx2 fork, experimental) room after the code for the USB mailbox's
+    // data mapping too
     result = LayeredFs::findFsCodeDestination(
-        ro, fs_process, source, future_heap_end, BuiltinCodeSize,
+        ro, fs_process, source, future_heap_end,
+        BuiltinCodeSize + UsbMappingGap + LayeredFs::UsbReserveSize,
         &plan_.executable_destination);
     if (R_FAILED(result)) {
         trigger_.reset();
         return result;
     }
+    plan_.usb_destination =
+        plan_.executable_destination + BuiltinCodeSize + UsbMappingGap;
 
     plan_.heap_source = source;
     next_version_address_ = source + VersionStartOffset;
@@ -318,7 +323,7 @@ bool LayeredFsInstallation::fillResidentSlots(u8* image,
         {ResidentSlot::FsBlockRelease, text_base + fs.block_release},
         {ResidentSlot::FsBlockManager, text_base + fs.block_manager},
         // (nx2 fork, experimental) usb_mailbox.hpp
-        {ResidentSlot::UsbMailbox, plan_.heap_source + UsbMailboxOffset},
+        {ResidentSlot::UsbMailbox, plan_.usb_destination},
     };
     for (const SlotValue& entry : values) {
         if (!entry.value ||

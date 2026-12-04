@@ -19,6 +19,9 @@ enum {
     OuncehenRoPublishFsContextCommand = 0x524f0021,
     /* (nx2 fork) bulk write into FS heap: the USB image window (layeredfs/usb_mailbox.hpp) */
     OuncehenRoWriteFsHeapCommand = 0x524f0028,
+    /* (nx2 fork) FS heap pages mapped as read-write data at a free FS address: the USB
+     * mailbox and its window. RO can map such pages into itself; plain heap it cannot. */
+    OuncehenRoMapFsDataCommand = 0x524f0029,
 };
 
 typedef struct {

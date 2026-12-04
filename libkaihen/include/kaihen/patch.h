@@ -278,6 +278,35 @@ NX_INLINE Result ouncehenMapFsCode(Service* ro, Handle fs_process,
 }
 
 /**
+ * @brief (nx2 fork) Maps FS-owned heap pages at a free FS address as
+ *        read-write data (a code-memory alias made writable).
+ * @param source Page-aligned FS heap pages that nothing uses.
+ * @param destination Page-aligned free address in FS.
+ * @param size Page-aligned number of bytes.
+ * @note The source becomes inaccessible; FS and RO both reach the pages at
+ *       the destination (ouncehenReadFsHeap, ouncehenWriteFsHeap and
+ *       ouncehenPublishFsContext accept it). For the USB image's mailbox:
+ *       the kernel lets RO map such pages, and never plain heap. The
+ *       mapping stays until FS exits.
+ */
+NX_INLINE Result ouncehenMapFsData(Service* ro, Handle fs_process,
+                                  u64 source, u64 destination, u64 size) {
+    if (!ro || !size || ((source | destination | size) & 0xfff))
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    OuncehenFsCodeMapping mapping = {0};
+    Result rc = svcGetProcessId(&mapping.process_id, fs_process);
+    if (R_FAILED(rc))
+        return rc;
+    mapping.source = source;
+    mapping.destination = destination;
+    mapping.size = size;
+    return serviceDispatchIn(ro, OuncehenRoMapFsDataCommand, mapping,
+        .in_num_handles = 1,
+        .in_handles = {fs_process},
+    );
+}
+
+/**
  * @brief Unmaps an executable FS alias made through ouncehenMapFsCode.
  * @note All entry patches targeting the alias must be removed and their
  *       in-flight calls finished first. The FS-owned source can then be freed.

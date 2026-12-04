@@ -4,10 +4,14 @@
 // nx2.ini's "image = usb:/path/romfs.bin" names it. HEN mounts the drive
 // (usbms, read only) the first time a title needs it, reads the image's
 // header and tables for the view like those of an image on SD, and serves
-// the resident's reads of it through the mailbox in FS's heap
+// the resident's reads of it through the mailbox in FS
 // (../../layeredfs/usb_mailbox.hpp): a thread of its own polls the mailbox
 // through RO and answers each request from the drive. That thread never
 // calls FS, so FS workers waiting on the mailbox cannot block it.
+//
+// The mailbox's pages are FS heap that RO maps as data at a free FS address
+// when the first USB title starts: RO can map such pages into itself to
+// read and write them, and plain heap never (the kernel answers 0xd401).
 #pragma once
 
 #include <switch.h>
@@ -23,10 +27,6 @@ void setSmProxy(SmProxy* proxy);
 /// written with, by a thread of its own.
 void setFsRoot(Handle fs_root);
 
-/// The retained storage channel into FS's memory (the one views are
-/// written with), for the probe a failed mailbox setup makes.
-void setChannel(Handle storage, s64 pointer_offset, s64 data_offset);
-
 /// True for a path that names a file on the USB drive ("usb:/...").
 bool isUsbPath(const char* path);
 
@@ -38,8 +38,9 @@ Result open(const char* path, u32 urb_size, u32 urbs, u64* size);
 /// Reads the open image.
 Result read(u64 offset, void* output, size_t size);
 
-/// Starts answering the resident's mailbox at mailbox (FS heap), once.
-Result serve(Service* ro, Handle fs_process, u64 mailbox);
+/// Maps the mailbox's pages (FS heap at source) as data at mailbox, the
+/// address the resident has, and starts answering it there. Once.
+Result serve(Service* ro, Handle fs_process, u64 source, u64 mailbox);
 
 /// Lets the drive go (its usb:hs session: usb:hs gives one), for a
 /// homebrew program that asks SM for usb:hs. Reads of the image fail

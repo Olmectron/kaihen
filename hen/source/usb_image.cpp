@@ -11,7 +11,6 @@
 #include <kaihen/patch.h>
 
 #include "../../common/sd_writer.hpp"
-#include "layeredfs_heap_channel.hpp"
 #include "../../layeredfs/usb_mailbox.hpp"
 #include "../../usbms/usbms.h"
 #include "log.hpp"
@@ -39,6 +38,7 @@ char g_file_path[0x301] = {};
 
 Thread g_thread;
 bool g_serving = false;
+bool g_mapped = false;     // the mailbox's pages are mapped as data in FS
 Service* g_ro = nullptr;
 Handle g_fs_process = INVALID_HANDLE;
 u64 g_mailbox = 0;
@@ -197,16 +197,6 @@ void setSmProxy(SmProxy* proxy) { g_proxy = proxy; }
 void setFsRoot(Handle fs_root) { g_fs_root = fs_root; }
 
 namespace {
-Handle g_channel_storage = INVALID_HANDLE;
-s64 g_channel_pointer = 0, g_channel_data = 0;
-} // namespace
-
-void setChannel(Handle storage, s64 pointer_offset, s64 data_offset) {
-    g_channel_storage = storage;
-    g_channel_pointer = pointer_offset, g_channel_data = data_offset;
-}
-
-namespace {
 
 /// Writes /kaihen/layeredfs/usb-status.txt when something went wrong, and
 /// every half minute while the game reads. A thread of its own: it may wait
@@ -253,8 +243,12 @@ namespace {
 void step(const char* text, bool first = false) {
     if (g_fs_root == INVALID_HANDLE) return;
     char line[160];
-    const int length = std::snprintf(line, sizeof(line), "%s\n", text);
+    int length = std::snprintf(line, sizeof(line), "%s\n", text);
     if (length <= 0) return;
+    if (length >= static_cast<int>(sizeof(line))) {  // cut short: end the line
+        length = sizeof(line) - 1;
+        line[length - 1] = '\n';
+    }
     SdAppendFile file;
     if (R_SUCCEEDED(file.open(g_fs_root, "/kaihen/layeredfs/usb-step.txt", first)) &&
         R_SUCCEEDED(file.write(line, static_cast<size_t>(length))))
@@ -352,108 +346,97 @@ void release() {
     mutexUnlock(&g_lock);
 }
 
-Result serve(Service* ro, Handle fs_process, u64 mailbox) {
+Result serve(Service* ro, Handle fs_process, u64 source, u64 mailbox) {
     if (g_serving) return mailbox == g_mailbox ? 0 : Failed;
-    if (!ro || fs_process == INVALID_HANDLE || !mailbox) return Failed;
+    if (!ro || fs_process == INVALID_HANDLE || !source || !mailbox) return Failed;
     g_ro = ro, g_fs_process = fs_process, g_mailbox = mailbox;
+    static MemoryInfo info;
+    unsigned stage = 1;
+    Result rc = 0;
+    if (!g_mapped) {
+        // The pages become data at mailbox, an address that was free: FS
+        // (the resident) and RO both reach them there. Nothing has used
+        // them (views stop before them), and the resident reads the mailbox
+        // only for a USB view, which is published after this succeeds.
+        step("4 mapping the mailbox's pages as data at a free FS address (RO)");
+        rc = ouncehenMapFsData(ro, fs_process, source, mailbox,
+                               LayeredFs::UsbReserveSize);
+        if (R_SUCCEEDED(rc)) {
+            g_mapped = true;  // never mapped a second time, whatever follows
+            info = {};
+            rc = ouncehenQueryFsMemory(ro, fs_process, mailbox, &info);
+            if (R_SUCCEEDED(rc) &&
+                (info.type != MemType_ModuleCodeMutable || info.perm != Perm_Rw ||
+                 info.attr || info.addr != mailbox ||
+                 info.size != LayeredFs::UsbReserveSize))
+                rc = Failed;
+        }
+    }
     // A fresh mailbox: free, no request; done and request start at one
     // because RO publishes done by compare-and-swap of a non-zero word.
-    // (static: RO maps the buffer of a write, and the kernel refuses to map
-    // HEN's main thread stack for it: 0xd401)
     alignas(0x1000) static UsbMailbox box;
     alignas(0x1000) static u64 magic;
     box = {};
     box.request = box.done = 1;
-    unsigned stage = 1;
-    step("4 writing the empty mailbox into FS's heap");
-    Result rc = writeHeap(mailbox, &box, sizeof(box));
     if (R_SUCCEEDED(rc)) {
         stage = 2;
-        step("5 writing the mailbox's mark");
+        step("5 writing the empty mailbox");
+        rc = writeHeap(mailbox, &box, sizeof(box));
+    }
+    if (R_SUCCEEDED(rc)) {
+        stage = 3;
+        step("6 writing the mailbox's mark");
         magic = LayeredFs::UsbMailboxMagic;
         rc = writeHeap(mailbox + offsetof(UsbMailbox, magic), &magic, sizeof(magic));
     }
     if (R_SUCCEEDED(rc)) {
-        stage = 3;
-        step("6 making the serving thread");
+        // read back through RO: what the serving thread will do all the time
+        stage = 4;
+        step("7 reading the mailbox back");
+        static UsbMailbox seen;
+        seen = {};
+        rc = readHeap(&seen, mailbox, sizeof(seen));
+        if (R_SUCCEEDED(rc) &&
+            (seen.magic != LayeredFs::UsbMailboxMagic || seen.request != 1 || seen.done != 1))
+            rc = Failed;
+    }
+    if (R_SUCCEEDED(rc)) {
+        stage = 5;
+        step("8 making the serving thread");
         rc = threadCreate(&g_thread, serverMain, nullptr, g_stack, sizeof(g_stack),
                           0x2b, -2);
     }
     if (R_SUCCEEDED(rc)) {
-        stage = 4;
-        step("7 starting the serving thread");
+        stage = 6;
+        step("9 starting the serving thread");
         g_server_thread = &g_thread;
         rc = threadStart(&g_thread);
     }
     if (R_FAILED(rc)) {
-        // where the mailbox is, as FS's memory map says: asked of RO, as
+        // what FS's memory map says of both addresses: asked of RO, as
         // everything about FS is (HEN may not ask the kernel itself: the
         // console stops with 2168-0008, a system call not allowed)
-        step("8 the mailbox failed; asking RO about FS's memory there");
-        static MemoryInfo info;
+        step("10 the mailbox failed; asking RO about FS's memory there");
         info = {};
         const Result query = ouncehenQueryFsMemory(ro, fs_process, mailbox, &info);
-        note("usb image: serving FS's mailbox at 0x%lx failed in step %u (1, 2 write, "
-             "3, 4 thread): 0x%x; there: 0x%x type %u perm %u attr %u, 0x%lx+0x%lx",
-             mailbox, stage, rc, query, info.type, info.perm, info.attr, info.addr, info.size);
-        char line[150];
-        std::snprintf(line, sizeof(line), "9 failed in stage %u: 0x%x (query 0x%x: type %u perm %u attr %u)",
-                      stage, rc, query, info.type, info.perm, info.attr);
+        static MemoryInfo heap;
+        heap = {};
+        const Result heap_query = ouncehenQueryFsMemory(ro, fs_process, source, &heap);
+        note("usb image: the mailbox at 0x%lx (pages 0x%lx) failed in stage %u (1 map, 2, 3 write, "
+             "4 read, 5, 6 thread): 0x%x; there: 0x%x type %u perm %u attr %u, 0x%lx+0x%lx; "
+             "pages: 0x%x type %u perm %u attr %u, 0x%lx+0x%lx",
+             mailbox, source, stage, rc, query, info.type, info.perm, info.attr, info.addr, info.size,
+             heap_query, heap.type, heap.perm, heap.attr, heap.addr, heap.size);
+        char line[159];
+        std::snprintf(line, sizeof(line),
+                      "11 failed in stage %u: 0x%x (there 0x%x: type %u perm %u attr %u size 0x%lx; "
+                      "pages 0x%x: type %u perm %u attr %u)",
+                      stage, rc, query, info.type, info.perm, info.attr, info.size,
+                      heap_query, heap.type, heap.perm, heap.attr);
         step(line);
-        if (stage == 1) {
-            // The other ways into FS's heap, on a word of the mailbox's page
-            // that nothing uses (the mailbox is 88 bytes of it).
-            const u64 spare = mailbox + 0x800;
-            alignas(0x1000) static u8 seen[0x1000];
-            static u64 word;
-            const Result ro_read = readHeap(seen, mailbox, sizeof(UsbMailbox));
-            word = 0;
-            const Result ro_write = writeHeap(spare, &word, sizeof(word));
-            const Result ro_replace = R_SUCCEEDED(ro_read)
-                ? ouncehenReplaceFsHeap(ro, fs_process, mailbox, seen, seen, 64) : ro_read;
-            Result heap_write = Failed;
-            if (void* buffer = std::malloc(0x1000)) {
-                std::memset(buffer, 0, 0x1000);
-                heap_write = writeHeap(spare, buffer, sizeof(word));
-                std::free(buffer);
-            }
-            std::snprintf(line, sizeof(line),
-                "10 through RO: read 0x%x, write 0x%x, replace 0x%x, write from HEN's heap 0x%x",
-                ro_read, ro_write, ro_replace, heap_write);
-            step(line);
-            note("usb image: %s", line);
-            Result begin = NotReady, read1 = NotReady, write1 = NotReady, read2 = NotReady,
-                   write2 = NotReady, restore = NotReady;
-            bool same = false;
-            if (g_channel_storage != INVALID_HANDLE) {
-                step("11 trying the storage channel");
-                LayeredFsHeapChannel channel(g_channel_storage, g_channel_pointer,
-                                             g_channel_data);
-                begin = channel.begin();
-                if (R_SUCCEEDED(begin)) {
-                    u64 before = 0, after = 0;
-                    const u64 mark = 0x4e58325553424d31ull;
-                    read1 = channel.read(spare, &before, sizeof(before));
-                    if (R_SUCCEEDED(read1))
-                        write1 = channel.write(spare, &mark, sizeof(mark));
-                    if (R_SUCCEEDED(write1))
-                        read2 = channel.read(spare, &after, sizeof(after));
-                    same = R_SUCCEEDED(read2) && after == mark;
-                    if (R_SUCCEEDED(write1))
-                        write2 = channel.write(spare, &before, sizeof(before));
-                    restore = channel.restore();
-                }
-            }
-            std::snprintf(line, sizeof(line),
-                "12 through the storage channel: begin 0x%x, read 0x%x, write 0x%x, read back 0x%x (%s), "
-                "put back 0x%x, restore 0x%x",
-                begin, read1, write1, read2, same ? "the same" : "not the same", write2, restore);
-            step(line);
-            note("usb image: %s", line);
-        }
     } else {
-        note("usb image: serving FS's mailbox at 0x%lx", mailbox);
-        step("8 the mailbox is served");
+        note("usb image: serving FS's mailbox at 0x%lx (pages 0x%lx)", mailbox, source);
+        step("10 the mailbox is served");
     }
     if (R_SUCCEEDED(rc)) g_serving = true;
     if (R_SUCCEEDED(rc)) {
