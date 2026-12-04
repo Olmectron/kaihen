@@ -156,6 +156,14 @@ void serverMain(void*) {
             svcSleepThread(idle < 3000000000ull ? 30000ull : 2000000ull);
             continue;
         }
+        // The request's words, read a second time: the first read may have
+        // caught the new sequence and the offset or size of the one before
+        // (the resident writes those first, but a copy reads in any order).
+        UsbMailbox again = {};
+        if (R_FAILED(readHeap(&again, g_mailbox, sizeof(again))) ||
+            again.request != box.request || again.done != box.done)
+            continue;
+        box = again;
         const u64 start = armGetSystemTick();
         u64 result = 0;
         const size_t size = box.size;

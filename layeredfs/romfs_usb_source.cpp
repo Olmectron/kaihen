@@ -10,17 +10,34 @@
 extern "C" {
 // The mailbox's address in FS's heap; zero until HEN fills the slot.
 extern uintptr_t layeredfsUsbMailbox __attribute__((visibility("hidden")));
+// svcSleepThread, below. A function of its own, never an svc inline: the
+// kernel comes back from an svc with x8 to x17 and the caller-saved FP
+// registers cleared (and x1 to x7 not kept), which is what the compiler
+// expects of a call and of nothing else. Inline, with x1 alone named as
+// lost, it kept the mailbox's addresses in x8 to x16 across the svc, and FS
+// read address 0 right after its first sleep: the whole console went down.
+void layeredfsUsbSleep(uint64_t ns) __attribute__((visibility("hidden")));
 }
+
+__asm__(
+    ".pushsection .text.layeredfsUsbSleep, \"ax\", %progbits\n"
+    ".balign 4\n"
+    ".hidden layeredfsUsbSleep\n"
+    ".global layeredfsUsbSleep\n"
+    ".type layeredfsUsbSleep, %function\n"
+    "layeredfsUsbSleep:\n"
+    "    bti c\n"
+    "    svc #0xb\n"
+    "    ret\n"
+    ".size layeredfsUsbSleep, . - layeredfsUsbSleep\n"
+    ".popsection\n");
 
 namespace {
 
 constexpr uint32_t UsbUnavailable = 0x2ee202;  // FS's "read failed" family
 constexpr uint32_t UsbTimedOut = 0x2ee402;
 
-inline void sleepNs(uint64_t ns) {
-    register uint64_t x0 __asm__("x0") = ns;
-    __asm__ volatile("svc #0xb" : "+r"(x0) : : "x1", "memory");
-}
+inline void sleepNs(uint64_t ns) { layeredfsUsbSleep(ns); }
 
 inline uint64_t ticks() {
     uint64_t value;
@@ -28,9 +45,14 @@ inline uint64_t ticks() {
     return value;
 }
 
-// The system counter runs at 19.2 MHz on Switch.
-constexpr uint64_t TicksPerSecond = 19200000;
-inline uint64_t nsToTicks(uint64_t ns) { return ns / 1000 * TicksPerSecond / 1000000; }
+// The counter's own frequency (19.2 MHz on Switch, the value used if it
+// reads as zero).
+inline uint64_t nsToTicks(uint64_t ns) {
+    uint64_t frequency;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+    if (!frequency) frequency = 19200000;
+    return ns / 1000 * frequency / 1000000;
+}
 
 inline uint64_t load(const uint64_t* p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 inline void store(uint64_t* p, uint64_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
