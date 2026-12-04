@@ -23,6 +23,10 @@ void setSmProxy(SmProxy* proxy);
 /// written with, by a thread of its own.
 void setFsRoot(Handle fs_root);
 
+/// The retained storage channel into FS's memory (the one views are
+/// written with), for the probe a failed mailbox setup makes.
+void setChannel(Handle storage, s64 pointer_offset, s64 data_offset);
+
 /// True for a path that names a file on the USB drive ("usb:/...").
 bool isUsbPath(const char* path);
 

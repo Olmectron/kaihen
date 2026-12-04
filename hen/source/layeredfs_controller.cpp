@@ -254,6 +254,12 @@ Result LayeredFsController::prepareApplicationOverlay(u64 program_id) {
     const u32 file_count = static_cast<u32>(resources.catalog->count());
     application_hook_.recordOverlay(OverlayStage_Scan, 0, file_count);
     LayeredFs::RomfsImageLayout image = {};
+    {
+        // (nx2 fork, experimental) for the USB mailbox's probe
+        const ounce::RetainedMemoryConfig& memory = game_.memoryChannel();
+        UsbImage::setChannel(memory.storage, memory.pointer_offset,
+                             memory.data_offset);
+    }
     const bool has_image = installation_->describeRomfsImage(program_id,
                                                              &image);
     const bool image_replaces =

@@ -5,11 +5,13 @@
 #include <cstdarg>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include <kaihen/patch.h>
 
 #include "../../common/sd_writer.hpp"
+#include "layeredfs_heap_channel.hpp"
 #include "../../layeredfs/usb_mailbox.hpp"
 #include "../../usbms/usbms.h"
 #include "log.hpp"
@@ -193,6 +195,16 @@ void serverMain(void*) {
 void setSmProxy(SmProxy* proxy) { g_proxy = proxy; }
 
 void setFsRoot(Handle fs_root) { g_fs_root = fs_root; }
+
+namespace {
+Handle g_channel_storage = INVALID_HANDLE;
+s64 g_channel_pointer = 0, g_channel_data = 0;
+} // namespace
+
+void setChannel(Handle storage, s64 pointer_offset, s64 data_offset) {
+    g_channel_storage = storage;
+    g_channel_pointer = pointer_offset, g_channel_data = data_offset;
+}
 
 namespace {
 
@@ -388,6 +400,57 @@ Result serve(Service* ro, Handle fs_process, u64 mailbox) {
         std::snprintf(line, sizeof(line), "9 failed in stage %u: 0x%x (query 0x%x: type %u perm %u attr %u)",
                       stage, rc, query, info.type, info.perm, info.attr);
         step(line);
+        if (stage == 1) {
+            // The other ways into FS's heap, on a word of the mailbox's page
+            // that nothing uses (the mailbox is 88 bytes of it).
+            const u64 spare = mailbox + 0x800;
+            alignas(0x1000) static u8 seen[0x1000];
+            static u64 word;
+            const Result ro_read = readHeap(seen, mailbox, sizeof(UsbMailbox));
+            word = 0;
+            const Result ro_write = writeHeap(spare, &word, sizeof(word));
+            const Result ro_replace = R_SUCCEEDED(ro_read)
+                ? ouncehenReplaceFsHeap(ro, fs_process, mailbox, seen, seen, 64) : ro_read;
+            Result heap_write = Failed;
+            if (void* buffer = std::malloc(0x1000)) {
+                std::memset(buffer, 0, 0x1000);
+                heap_write = writeHeap(spare, buffer, sizeof(word));
+                std::free(buffer);
+            }
+            std::snprintf(line, sizeof(line),
+                "10 through RO: read 0x%x, write 0x%x, replace 0x%x, write from HEN's heap 0x%x",
+                ro_read, ro_write, ro_replace, heap_write);
+            step(line);
+            note("usb image: %s", line);
+            Result begin = NotReady, read1 = NotReady, write1 = NotReady, read2 = NotReady,
+                   write2 = NotReady, restore = NotReady;
+            bool same = false;
+            if (g_channel_storage != INVALID_HANDLE) {
+                step("11 trying the storage channel");
+                LayeredFsHeapChannel channel(g_channel_storage, g_channel_pointer,
+                                             g_channel_data);
+                begin = channel.begin();
+                if (R_SUCCEEDED(begin)) {
+                    u64 before = 0, after = 0;
+                    const u64 mark = 0x4e58325553424d31ull;
+                    read1 = channel.read(spare, &before, sizeof(before));
+                    if (R_SUCCEEDED(read1))
+                        write1 = channel.write(spare, &mark, sizeof(mark));
+                    if (R_SUCCEEDED(write1))
+                        read2 = channel.read(spare, &after, sizeof(after));
+                    same = R_SUCCEEDED(read2) && after == mark;
+                    if (R_SUCCEEDED(write1))
+                        write2 = channel.write(spare, &before, sizeof(before));
+                    restore = channel.restore();
+                }
+            }
+            std::snprintf(line, sizeof(line),
+                "12 through the storage channel: begin 0x%x, read 0x%x, write 0x%x, read back 0x%x (%s), "
+                "put back 0x%x, restore 0x%x",
+                begin, read1, write1, read2, same ? "the same" : "not the same", write2, restore);
+            step(line);
+            note("usb image: %s", line);
+        }
     } else {
         note("usb image: serving FS's mailbox at 0x%lx", mailbox);
         step("8 the mailbox is served");
