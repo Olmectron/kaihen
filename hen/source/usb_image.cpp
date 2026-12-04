@@ -233,6 +233,25 @@ void reportMain(void*) {
 
 } // namespace
 
+namespace {
+
+/// One line added to /kaihen/layeredfs/usb-step.txt (begun anew with first),
+/// written and closed before the step it names is taken. Only from the
+/// thread that prepares a game's start, never the serving one.
+void step(const char* text, bool first = false) {
+    if (g_fs_root == INVALID_HANDLE) return;
+    char line[160];
+    const int length = std::snprintf(line, sizeof(line), "%s\n", text);
+    if (length <= 0) return;
+    SdAppendFile file;
+    if (R_SUCCEEDED(file.open(g_fs_root, "/kaihen/layeredfs/usb-step.txt", first)) &&
+        R_SUCCEEDED(file.write(line, static_cast<size_t>(length))))
+        file.flush();
+    file.close();
+}
+
+} // namespace
+
 bool isUsbPath(const char* path) {
     return path && path[0] == 'u' && path[1] == 's' && path[2] == 'b' &&
            path[3] == ':';
@@ -240,9 +259,11 @@ bool isUsbPath(const char* path) {
 
 Result open(const char* path, u32 urb_size, u32 urbs, u64* size) {
     if (!isUsbPath(path) || !size) return Failed;
+    step("1 opening the drive (usb:hs, its partition)", true);
     lock();
     Result rc = Failed;
     if (mount(urb_size, urbs)) {
+        step("2 the drive is mounted; opening the image");
         if (g_file && std::strcmp(g_file_path, path) == 0) {
             rc = 0;
         } else {
@@ -260,6 +281,7 @@ Result open(const char* path, u32 urb_size, u32 urbs, u64* size) {
     }
     if (R_SUCCEEDED(rc)) *size = g_file_size;
     mutexUnlock(&g_lock);
+    step(R_SUCCEEDED(rc) ? "3 the image is open" : "3 the image could not be opened");
     return rc;
 }
 
@@ -330,33 +352,45 @@ Result serve(Service* ro, Handle fs_process, u64 mailbox) {
     alignas(0x1000) static u64 magic;
     box = {};
     box.request = box.done = 1;
-    unsigned step = 1;
+    unsigned stage = 1;
+    step("4 writing the empty mailbox into FS's heap");
     Result rc = writeHeap(mailbox, &box, sizeof(box));
     if (R_SUCCEEDED(rc)) {
-        step = 2;
+        stage = 2;
+        step("5 writing the mailbox's mark");
         magic = LayeredFs::UsbMailboxMagic;
         rc = writeHeap(mailbox + offsetof(UsbMailbox, magic), &magic, sizeof(magic));
     }
     if (R_SUCCEEDED(rc)) {
-        step = 3;
+        stage = 3;
+        step("6 making the serving thread");
         rc = threadCreate(&g_thread, serverMain, nullptr, g_stack, sizeof(g_stack),
                           0x2b, -2);
     }
     if (R_SUCCEEDED(rc)) {
-        step = 4;
+        stage = 4;
+        step("7 starting the serving thread");
         g_server_thread = &g_thread;
         rc = threadStart(&g_thread);
     }
     if (R_FAILED(rc)) {
-        // where the mailbox is, as FS's memory map says
-        MemoryInfo info = {};
-        u32 page = 0;
-        const Result query = svcQueryProcessMemory(&info, &page, fs_process, mailbox);
+        // where the mailbox is, as FS's memory map says: asked of RO, as
+        // everything about FS is (HEN may not ask the kernel itself: the
+        // console stops with 2168-0008, a system call not allowed)
+        step("8 the mailbox failed; asking RO about FS's memory there");
+        static MemoryInfo info;
+        info = {};
+        const Result query = ouncehenQueryFsMemory(ro, fs_process, mailbox, &info);
         note("usb image: serving FS's mailbox at 0x%lx failed in step %u (1, 2 write, "
              "3, 4 thread): 0x%x; there: 0x%x type %u perm %u attr %u, 0x%lx+0x%lx",
-             mailbox, step, rc, query, info.type, info.perm, info.attr, info.addr, info.size);
+             mailbox, stage, rc, query, info.type, info.perm, info.attr, info.addr, info.size);
+        char line[150];
+        std::snprintf(line, sizeof(line), "9 failed in stage %u: 0x%x (query 0x%x: type %u perm %u attr %u)",
+                      stage, rc, query, info.type, info.perm, info.attr);
+        step(line);
     } else {
         note("usb image: serving FS's mailbox at 0x%lx", mailbox);
+        step("8 the mailbox is served");
     }
     if (R_SUCCEEDED(rc)) g_serving = true;
     if (R_SUCCEEDED(rc)) {
