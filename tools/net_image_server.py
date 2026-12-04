@@ -5,8 +5,10 @@ for a title whose nx2.ini says "image = net:/..." (hen/source/net_client.hpp has
 protocol). The nx2-flow companion does the same from its own window; this is the same
 server without one, and what the client's tests run against.
 
-It listens on one address of this PC, the one the console reaches (never all of them),
-and only reads files under the folder it is given.
+It listens on one address of this PC, the one the console reaches (all of them only when
+0.0.0.0 is given), and only reads files under the folder it is given. A console that asks
+the network who serves games ("NXN1?" to the same port, UDP) is answered "NXN1!" and the
+port, so that nobody has to type this PC's address.
 
 usage: net_image_server.py <folder> [address [port]]     (192.168.0.67, 28380)
 """
@@ -176,6 +178,24 @@ def serve(conn, root, peer):
             say('%s: closed after %d reads of %s, %.1f MiB in %.1f s' % (peer, reads, name, sent / 1048576, took))
 
 
+def answer_finders(address, port):
+    """UDP: "NXN1?" asked of the network is answered "NXN1!" and the port (the asker has this PC's address by it)."""
+    finder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        finder.bind((address, port))
+    except OSError as error:
+        say("consoles can't find this PC by themselves (%s): its address is typed there" % error)
+        return
+    while True:
+        try:
+            data, peer = finder.recvfrom(64)
+        except OSError:
+            continue
+        if data[:5] == b'NXN1?':
+            finder.sendto(b'NXN1!' + struct.pack('<H', port), peer)
+            say('%s asked who serves games' % peer[0])
+
+
 def main():
     if len(sys.argv) < 2 or not os.path.isdir(sys.argv[1]):
         sys.exit(__doc__)
@@ -188,6 +208,7 @@ def main():
     listener.bind((address, port))
     listener.listen(8)
     say('serving %s on %s:%d' % (root, address, port))
+    threading.Thread(target=answer_finders, args=(address, port), daemon=True).start()
     while True:
         conn, peer = listener.accept()
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
