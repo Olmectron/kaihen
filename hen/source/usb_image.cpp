@@ -48,6 +48,7 @@ Thread* g_server_thread = nullptr;
 
 // Counters for the status line (written by the serving thread only).
 u64 g_requests = 0, g_failures = 0, g_served_bytes = 0, g_busy_ticks = 0;
+u64 g_drive_ticks = 0, g_ro_ticks = 0;  // of g_busy_ticks: reading the drive, writing through RO
 Result g_last_error = 0;
 u64 g_worst_ticks = 0;         // the slowest request
 u64 g_box_timeouts = 0;        // FS's count of requests that waited too long
@@ -169,15 +170,20 @@ void serverMain(void*) {
         const u64 start = armGetSystemTick();
         u64 result = 0;
         const size_t size = box.size;
-        if (!size || size > sizeof(g_window) ||
-            R_FAILED(read(box.offset, g_window, size))) {
+        const bool was_read = size && size <= sizeof(g_window) &&
+                              R_SUCCEEDED(read(box.offset, g_window, size));
+        const u64 read_end = armGetSystemTick();
+        if (!was_read) {
             result = ReadFailed;
             g_failures++;
         } else if (R_FAILED(g_last_error = writeHeap(window, g_window, size))) {
             result = ReadFailed;
             g_failures++;
         }
-        writeHeap(g_mailbox + offsetof(UsbMailbox, result), &result, sizeof(result));
+        // (the resident set the result to zero with its request: written
+        // only for a read that failed)
+        if (result)
+            writeHeap(g_mailbox + offsetof(UsbMailbox, result), &result, sizeof(result));
         // The resident waits for done to reach its request.
         ouncehenPublishFsContext(g_ro, g_fs_process,
                                  g_mailbox + offsetof(UsbMailbox, done),
@@ -185,6 +191,8 @@ void serverMain(void*) {
         g_requests++;
         if (!result) g_served_bytes += size;
         last_activity = armGetSystemTick();
+        g_drive_ticks += read_end - start;
+        g_ro_ticks += last_activity - read_end;
         g_busy_ticks += last_activity - start;
         if (last_activity - start > g_worst_ticks) g_worst_ticks = last_activity - start;
     }
@@ -471,6 +479,14 @@ void describe(char* output, size_t size) {
             g_mounted ? usbms_info()->urb_size : g_urb,
             armTicksToNs(g_worst_ticks) / 1000000, g_read_failures, g_recoveries,
             g_recovered, g_box_timeouts, g_box_dead ? ", reads no more" : "");
+    if (length < size)
+        length += std::snprintf(output + length, size - length,
+            "\nUSB time: %lu ms in the drive (%lu commands, %lu MiB read from it), "
+            "%lu ms writing through RO",
+            armTicksToNs(g_drive_ticks) / 1000000,
+            g_mounted ? usbms_info()->commands : 0,
+            g_mounted ? usbms_info()->bytes_read >> 20 : 0,
+            armTicksToNs(g_ro_ticks) / 1000000);
     if (g_read_failures && length < size)
         length += std::snprintf(output + length, size - length,
             "\nUSB last failure: %lu s after the start, 0x%lx bytes at 0x%lx: %s",

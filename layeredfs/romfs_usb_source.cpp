@@ -89,11 +89,15 @@ extern "C" uint32_t layeredfsReadUsbSource(uint64_t image_offset,
     uint32_t result = 0;
     uint64_t completed = 0;
     while (completed < size) {
-        const uint64_t piece = size - completed < UsbWindowSize
-                                   ? size - completed : UsbWindowSize;
-        box->offset = image_offset + completed;
+        // Cut at multiples of the window's size in the image: every piece
+        // but the first then starts on a block of the drive and is one whole
+        // command there.
+        const uint64_t at = image_offset + completed;
+        const uint64_t room = UsbWindowSize - (at & (UsbWindowSize - 1));
+        const uint64_t piece = size - completed < room ? size - completed : room;
+        box->offset = at;
         box->size = piece;
-        box->result = ~0ull;
+        box->result = 0;
         const uint64_t sequence = box->request + 1;
         store(&box->request, sequence);
         const uint64_t start = ticks();

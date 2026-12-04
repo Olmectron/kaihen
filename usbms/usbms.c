@@ -13,10 +13,18 @@
 #define CBW_SIGNATURE 0x43425355u
 #define CSW_SIGNATURE 0x53425355u
 
+/* A run of a file on the drive: bytes of it from start on, at block lba. */
+typedef struct {
+    u64 start, bytes;
+    u32 lba;
+} Extent;
+
 struct UsbmsFile {
     FIL fil;
     u64 size;
     DWORD* link_map;
+    Extent* extent;     /* its runs, when known: read straight from the drive */
+    u32 extents, at;    /* (at: the run the last read was in) */
 };
 
 static Mutex g_lock;
@@ -38,9 +46,11 @@ static u32 rd32le(const u8* p) { return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] <
 static u64 rd64le(const u8* p) { return rd32le(p) | (u64)rd32le(p + 4) << 32; }
 
 /* One command: CBW, data in (urbs x urb_size, or a single URB of len for
- * small replies), CSW. out gets len bytes. Returns the CSW status (0 good,
- * 1 failed), or -1 for a transport failure. */
-static int command(const u8* cdb, u8 cdb_len, u32 len, void* out) {
+ * small replies), CSW. out gets take bytes of the len read, from skip on
+ * (what a command reads beyond them stays in the endpoint's buffer).
+ * Returns the CSW status (0 good, 1 failed), or -1 for a transport
+ * failure. */
+static int command_part(const u8* cdb, u8 cdb_len, u32 len, u32 skip, u32 take, void* out) {
     u8 cbw[HS_CBW_LEN] = {0};
     const u32 tag = g_tag++;
     cbw[0] = 0x55, cbw[1] = 0x53, cbw[2] = 0x42, cbw[3] = 0x43;
@@ -58,8 +68,8 @@ static int command(const u8* cdb, u8 cdb_len, u32 len, void* out) {
         if (len <= HS_PAGE) rc = hs_receive(len, 1, &got);
         else if (len % urb == 0 && len / urb <= g_info.urbs) rc = hs_receive(urb, len / urb, &got);
         else return -1;
-        if (rc || got != len) return -1;
-        memcpy(out, hs_in_data(), len);
+        if (rc || got != len || skip > len || take > len - skip) return -1;
+        memcpy(out, hs_in_data() + skip, take);
     }
     u8 csw[HS_CSW_LEN];
     if (hs_receive_csw(csw)) return -1;
@@ -71,6 +81,10 @@ static int command(const u8* cdb, u8 cdb_len, u32 len, void* out) {
     return csw[12];
 }
 
+static int command(const u8* cdb, u8 cdb_len, u32 len, void* out) {
+    return command_part(cdb, cdb_len, len, 0, len, out);
+}
+
 static int request_sense(void) {
     const u8 cdb[6] = {0x03, 0, 0, 0, 18, 0};
     u8 sense[18];
@@ -79,33 +93,66 @@ static int request_sense(void) {
     return rc;
 }
 
-/* count blocks at lba into out, in commands of at most urbs x urb_size. */
-static int read_blocks(u32 lba, u32 count, u8* out) {
-    const u32 bs = g_info.block_size;
-    const u32 per = g_info.urb_size * g_info.urbs / bs;
-    while (count) {
-        u32 n = count < per ? count : per;
-        /* A data phase is whole URBs: a shorter tail goes 4 KiB at a time. */
-        u32 bytes = n * bs;
-        if (bytes > HS_PAGE && bytes % g_info.urb_size) {
-            n = bytes / g_info.urb_size * g_info.urb_size / bs;
-            if (!n) n = HS_PAGE / bs;
-            bytes = n * bs;
+/* take bytes into out, from skip bytes after block lba's start: blocks that
+ * follow one another on the drive, in commands of at most urbs x urb_size.
+ * A data phase is whole URBs (or one of a page at most), so a command reads
+ * on to the next whole URB when the bytes wanted end before it: one command
+ * with some bytes unused costs far less than several small ones. Only at
+ * the drive's very end, where there is nothing to read on into, the tail
+ * goes a page at a time. */
+static int read_bytes(u32 lba, u32 skip, u32 take, u8* out) {
+    const u32 bs = g_info.block_size, urb = g_info.urb_size;
+    const u32 most = urb * g_info.urbs;
+    if (!bs || !most) return -1;
+    lba += skip / bs, skip %= bs;
+    while (take) {
+        const u64 want = (u64)skip + take;   /* from lba's start */
+        u32 bytes;                           /* this command's data phase */
+        if (want >= most) {
+            bytes = most;
+        } else {
+            bytes = (u32)((want + bs - 1) / bs * bs);
+            if (bytes > HS_PAGE && bytes % urb) {
+                const u32 up = (bytes + urb - 1) / urb * urb;
+                if ((u64)lba + up / bs <= g_info.block_count) {
+                    bytes = up;
+                } else {
+                    bytes = bytes / urb * urb;
+                    if (!bytes) bytes = HS_PAGE;
+                }
+            }
         }
+        if ((u64)lba + bytes / bs > g_info.block_count) {
+            fail("a read past the drive's end");
+            return -1;
+        }
+        const u32 n = bytes / bs;
+        const u32 part = take < bytes - skip ? take : bytes - skip;
         u8 cdb[10] = {0x28, 0};
         wr32be(cdb + 2, lba);
         cdb[7] = (u8)(n >> 8), cdb[8] = (u8)n;
-        int rc = command(cdb, 10, bytes, out);
+        int rc = command_part(cdb, 10, bytes, skip, part, out);
         if (rc == 1) {   /* once more after the drive said why */
             request_sense();
-            rc = command(cdb, 10, bytes, out);
+            rc = command_part(cdb, 10, bytes, skip, part, out);
         }
         if (rc) {
             fail(rc < 0 ? "USB transfer failed" : "the drive refused a read");
             return -1;
         }
         g_info.bytes_read += bytes;
-        lba += n, count -= n, out += bytes;
+        lba += n, out += part, take -= part, skip = 0;
+    }
+    return 0;
+}
+
+/* count blocks at lba into out. */
+static int read_blocks(u32 lba, u32 count, u8* out) {
+    const u32 bs = g_info.block_size;
+    while (count) {
+        const u32 n = count < 0x100000 ? count : 0x100000;   /* (bytes in a u32) */
+        if (read_bytes(lba, 0, n * bs, out)) return -1;
+        lba += n, count -= n, out += (size_t)n * bs;
     }
     return 0;
 }
@@ -321,6 +368,70 @@ int usbms_read_blocks(u32 lba, u32 count, void* out) {
     return rc;
 }
 
+/* Where the file's bytes are on the drive, run by run, so that a read goes
+ * straight to the drive in whole commands (FatFs reads a file one cluster
+ * at a time). From the cluster link map (FAT32), or the single run of an
+ * exFAT file that is contiguous; any other file is left to FatFs. */
+static void map_extents(UsbmsFile* f) {
+    const u64 cluster = (u64)g_fs.csize * g_info.block_size;
+    if (!cluster || !f->size) return;
+    DWORD one[3];
+    const DWORD* table;
+    if (f->link_map) {
+        table = f->link_map + 1;
+    } else if (g_fs.fs_type == FS_EXFAT && f->fil.obj.stat == 2) {
+        const u64 clusters = (f->size + cluster - 1) / cluster;
+        if (clusters > 0xffffffffull) return;
+        one[0] = (DWORD)clusters, one[1] = f->fil.obj.sclust, one[2] = 0;
+        table = one;
+    } else {
+        return;
+    }
+    u32 runs = 0;
+    while (table[2 * runs]) runs++;
+    if (!runs) return;
+    Extent* e = malloc(runs * sizeof(Extent));
+    if (!e) return;
+    u64 start = 0;
+    for (u32 k = 0; k < runs; k++) {
+        const u64 clusters = table[2 * k], first = table[2 * k + 1];
+        const u64 lba = (u64)g_info.partition_lba + g_fs.database + (first - 2) * g_fs.csize;
+        if (first < 2 || first + clusters > g_fs.n_fatent ||
+            lba + clusters * g_fs.csize > g_info.block_count) {
+            free(e);
+            return;
+        }
+        e[k].start = start, e[k].bytes = clusters * cluster, e[k].lba = (u32)lba;
+        start += e[k].bytes;
+    }
+    if (start < f->size) {
+        free(e);
+        return;
+    }
+    f->extent = e, f->extents = runs, f->at = 0;
+    hs_logf("usbms: a file of %u run%s (clusters of %u KiB): read straight from the drive",
+            runs, runs == 1 ? "" : "s", (u32)(cluster >> 10));
+}
+
+/* size bytes at offset of a file whose runs are known. */
+static int read_direct(UsbmsFile* f, u64 offset, u8* out, size_t size) {
+    const u32 bs = g_info.block_size;
+    while (size) {
+        u32 k = f->at;
+        if (k >= f->extents || offset < f->extent[k].start) k = 0;
+        while (k < f->extents && offset >= f->extent[k].start + f->extent[k].bytes) k++;
+        if (k >= f->extents) return -1;
+        f->at = k;
+        const Extent* e = &f->extent[k];
+        const u64 inside = offset - e->start, left = e->bytes - inside;
+        u32 n = size < 0x40000000 ? (u32)size : 0x40000000;
+        if (n > left) n = (u32)left;
+        if (read_bytes(e->lba + (u32)(inside / bs), (u32)(inside % bs), n, out)) return -1;
+        out += n, offset += n, size -= n;
+    }
+    return 0;
+}
+
 UsbmsFile* usbms_file_open(const char* path, u64* size) {
     mutexLock(&g_lock);
     UsbmsFile* f = NULL;
@@ -354,6 +465,7 @@ UsbmsFile* usbms_file_open(const char* path, u64* size) {
             if (lm != FR_NOT_ENOUGH_CORE || want > (1u << 22)) break;
         }
     }
+    map_extents(f);
 out:
     mutexUnlock(&g_lock);
     return f;
@@ -364,8 +476,10 @@ int usbms_file_read(UsbmsFile* f, u64 offset, void* out, size_t size) {
     mutexLock(&g_lock);
     int rc = -1;
     UINT got = 0;
-    if (g_mounted && f_lseek(&f->fil, (FSIZE_t)offset) == FR_OK &&
-        f_read(&f->fil, out, (UINT)size, &got) == FR_OK && got == size)
+    if (g_mounted && f->extent)
+        rc = read_direct(f, offset, out, size);
+    else if (g_mounted && f_lseek(&f->fil, (FSIZE_t)offset) == FR_OK &&
+             f_read(&f->fil, out, (UINT)size, &got) == FR_OK && got == size)
         rc = 0;
     mutexUnlock(&g_lock);
     return rc;
@@ -376,6 +490,7 @@ void usbms_file_close(UsbmsFile* f) {
     mutexLock(&g_lock);
     if (g_mounted) f_close(&f->fil);
     free(f->link_map);
+    free(f->extent);
     free(f);
     mutexUnlock(&g_lock);
 }

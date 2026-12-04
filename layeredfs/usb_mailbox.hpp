@@ -49,8 +49,8 @@ struct UsbMailbox {
     /// The request: size bytes of the image at offset, into the window.
     std::uint64_t offset;
     std::uint64_t size;
-    /// HEN's answer: zero, or the result of a failed read. Written before
-    /// done.
+    /// Zero (the resident sets it with its request), or the result of a
+    /// read that failed, which HEN writes before done.
     std::uint64_t result;
     /// Non-zero once a request timed out: every later read fails at once.
     std::uint64_t dead;
