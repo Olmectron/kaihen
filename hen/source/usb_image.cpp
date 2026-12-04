@@ -14,6 +14,8 @@
 #include "../../layeredfs/usb_mailbox.hpp"
 #include "../../usbms/usbms.h"
 #include "log.hpp"
+#include "net_client.hpp"
+#include "net_socket.hpp"
 #include "sm_proxy.hpp"
 
 namespace UsbImage {
@@ -33,6 +35,14 @@ bool g_opened = false;     // usb:hs session open
 bool g_mounted = false;
 bool g_broken = false;     // a failed mount: not tried again until reboot
 UsbmsImage* g_file = nullptr;
+// The image is on a PC (openNet): reads go to NetClient, not the drive.
+bool g_net = false;
+u32 g_net_address = 0;
+u16 g_net_port = 0;
+char g_net_path[0x301] = {};
+/// How long a read may take with the connection made anew: less than the
+/// resident waits for a request (UsbRequestTimeoutNs).
+constexpr unsigned NetReadWaitMs = 10000;
 u64 g_file_size = 0;
 char g_file_path[0x301] = {};
 
@@ -200,7 +210,10 @@ void serverMain(void*) {
 
 } // namespace
 
-void setSmProxy(SmProxy* proxy) { g_proxy = proxy; }
+void setSmProxy(SmProxy* proxy) {
+    g_proxy = proxy;
+    NetSocket::setSmProxy(proxy);
+}
 
 void setFsRoot(Handle fs_root) { g_fs_root = fs_root; }
 
@@ -275,6 +288,7 @@ Result open(const char* path, u32 urb_size, u32 urbs, u64* size) {
     if (!isUsbPath(path) || !size) return Failed;
     step("1 opening the drive (usb:hs, its partition)", true);
     lock();
+    g_net = false;
     Result rc = Failed;
     if (mount(urb_size, urbs)) {
         step("2 the drive is mounted; opening the image");
@@ -299,9 +313,49 @@ Result open(const char* path, u32 urb_size, u32 urbs, u64* size) {
     return rc;
 }
 
+Result openNet(const char* path, u32 address, u16 port, u64* size) {
+    if (!isUsbPath(path) || !size) return Failed;
+    step("1 connecting to the PC (the sockets service, then the image)", true);
+    lock();
+    Result rc = Failed;
+    u64 file_size = 0;
+    NetClient::setTransport(NetSocket::transport());
+    if (!address) {
+        note("net image: nx2.ini has no net_host (the PC's address)");
+    } else if (NetClient::open(address, port, path + 4, &file_size, 5000)) {
+        g_net = true;
+        g_net_address = address, g_net_port = port;
+        std::snprintf(g_net_path, sizeof(g_net_path), "%s", path + 4);
+        note("net image: %s of %lu MiB on %u.%u.%u.%u:%u", g_net_path, file_size >> 20,
+             address >> 24, address >> 16 & 0xff, address >> 8 & 0xff, address & 0xff, port);
+        rc = 0;
+    } else {
+        char sockets[200];
+        NetSocket::describe(sockets, sizeof(sockets));
+        note("net image: %s on %u.%u.%u.%u:%u: %s (%s)", path + 4, address >> 24,
+             address >> 16 & 0xff, address >> 8 & 0xff, address & 0xff, port,
+             NetClient::error(), sockets);
+    }
+    if (R_SUCCEEDED(rc)) *size = file_size;
+    mutexUnlock(&g_lock);
+    step(R_SUCCEEDED(rc) ? "3 the image is open on the PC"
+                         : "3 the image could not be opened on the PC");
+    return rc;
+}
+
 Result read(u64 offset, void* output, size_t size) {
     // (under the lock: release() may close the image and the drive)
     lock();
+    if (g_net) {
+        const bool was_read = NetClient::read(offset, output, size, NetReadWaitMs);
+        if (!was_read) {
+            g_read_failures++;
+            std::snprintf(g_fail_text, sizeof(g_fail_text), "%s", NetClient::error());
+            g_fail_offset = offset, g_fail_size = size, g_fail_tick = armGetSystemTick();
+        }
+        mutexUnlock(&g_lock);
+        return was_read ? 0 : Failed;
+    }
     UsbmsImage* file = g_file;
     Result rc = !file ? NotReady
                 : usbms_image_read(file, offset, output, size) ? Failed : 0;
@@ -459,7 +513,25 @@ Result serve(Service* ro, Handle fs_process, u64 source, u64 mailbox) {
 void describe(char* output, size_t size) {
     if (!size) return;
     size_t length = 0;
-    if (!g_mounted) {
+    if (g_net) {
+        const NetClient::Counters& net = NetClient::counters();
+        const u64 busy_ms = armTicksToNs(g_busy_ticks) / 1000000;
+        char sockets[200];
+        NetSocket::describe(sockets, sizeof(sockets));
+        length = std::snprintf(output, size,
+            "PC: %s on %u.%u.%u.%u:%u, %lu requests, %lu failed, %lu MiB in %lu ms "
+            "(%lu MiB/s)\nPC reads: slowest %lu ms; %lu ms in the network, %lu ms writing "
+            "through RO; connected %lu times, %lu lost under a read, %lu reads failed; "
+            "FS: %lu timed out%s\nPC %s",
+            g_net_path, g_net_address >> 24, g_net_address >> 16 & 0xff,
+            g_net_address >> 8 & 0xff, g_net_address & 0xff, g_net_port, g_requests,
+            g_failures, g_served_bytes >> 20, busy_ms,
+            busy_ms ? (g_served_bytes >> 20) * 1000 / busy_ms : 0,
+            armTicksToNs(g_worst_ticks) / 1000000, armTicksToNs(g_drive_ticks) / 1000000,
+            armTicksToNs(g_ro_ticks) / 1000000, net.connects, net.reconnects, net.failures,
+            g_box_timeouts, g_box_dead ? ", reads no more" : "", sockets);
+        if (length > size) length = size;
+    } else if (!g_mounted) {
         length = std::snprintf(output, size, "USB: %s",
                                g_broken ? usbms_error() : "not used");
     } else {
@@ -471,7 +543,7 @@ void describe(char* output, size_t size) {
             info->speed, g_requests, g_failures, g_served_bytes >> 20, busy_ms,
             busy_ms ? (g_served_bytes >> 20) * 1000 / busy_ms : 0);
     }
-    if (length < size)
+    if (!g_net && length < size)
         length += std::snprintf(output + length, size - length,
             "\nUSB reads: of %u x %u bytes, slowest %lu ms; %lu failed in the drive, "
             "%lu reopened, %lu read on the second try; FS: %lu timed out%s",
@@ -479,7 +551,7 @@ void describe(char* output, size_t size) {
             g_mounted ? usbms_info()->urb_size : g_urb,
             armTicksToNs(g_worst_ticks) / 1000000, g_read_failures, g_recoveries,
             g_recovered, g_box_timeouts, g_box_dead ? ", reads no more" : "");
-    if (length < size)
+    if (!g_net && length < size)
         length += std::snprintf(output + length, size - length,
             "\nUSB time: %lu ms in the drive (%lu commands, %lu MiB read from it), "
             "%lu ms writing through RO",

@@ -15,6 +15,12 @@
 // drive (FAT32 or exFAT, the first partition), through HEN; usb_urb and
 // usb_urbs set the form of each USB read (4096 x 4 when left out).
 //
+// (experimental) image = net:/games/x/romfs.bin reads the image from a PC on
+// the local network that serves a folder (the nx2-flow companion, or
+// tools/net_image_server.py); the path starts at that folder.
+// net_host = 192.168.0.67:28380 names the PC: a private address, and the
+// port may be left out.
+//
 // A title folder without nx2.ini behaves as in stock kaiHEN. Paths start at
 // the SD card's root ("sdmc:" may be written before them).
 #pragma once
@@ -40,6 +46,12 @@ struct Config {
     /// (experimental) usb_urb, usb_urbs: the USB read form; 0 = default.
     u32 usb_urb = 0;
     u32 usb_urbs = 0;
+    /// (experimental) image = net:/...: the image is on a PC. It is kept
+    /// in image as "usb:/...", the name of an image that HEN serves. The
+    /// PC's address (host order; zero when net_host is missing) and port.
+    bool image_net = false;
+    u32 net_address = 0;
+    u16 net_port = 0;
     /// [saves] dir, read for tools; HEN doesn't use it yet.
     char saves[LayeredFs::SdTreePathCapacity] = {};
     /// Lines that were not understood, for the status file.

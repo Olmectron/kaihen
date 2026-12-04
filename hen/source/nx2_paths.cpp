@@ -33,15 +33,53 @@ bool equals(const char* begin, const char* end, const char* word) {
     return true;
 }
 
+/// "a.b.c.d" or "a.b.c.d:port" with a private address (HEN reads from the
+/// local network only).
+bool parseHost(const char* begin, const char* end, u32* address, u16* port) {
+    u32 number[5] = {0, 0, 0, 0, 28380};
+    size_t count = 0;
+    bool in_number = false;
+    for (const char* c = begin; c < end; c++) {
+        if (*c >= '0' && *c <= '9') {
+            if (!in_number) {
+                if (count == 5) return false;
+                number[count++] = 0;
+                in_number = true;
+            }
+            number[count - 1] = number[count - 1] * 10 + static_cast<u32>(*c - '0');
+            if (number[count - 1] > 65535) return false;
+        } else {
+            // a dot between the address's numbers, a colon before the port
+            if (!in_number || *c != (count < 4 ? '.' : ':') || count == 5) return false;
+            in_number = false;
+        }
+    }
+    if (!in_number || count < 4) return false;
+    const u32 a = number[0], b = number[1];
+    if (a > 255 || b > 255 || number[2] > 255 || number[3] > 255 || !number[4]) return false;
+    if (!(a == 10 || (a == 192 && b == 168) || (a == 172 && b >= 16 && b <= 31))) return false;
+    *address = a << 24 | b << 16 | number[2] << 8 | number[3];
+    *port = static_cast<u16>(number[4]);
+    return true;
+}
+
 /// Copies an SD path: "sdmc:" dropped, it must then start with '/', and
 /// "//", "/./" and "/../" are refused.
 bool copyPath(const char* begin, const char* end,
-              char (&output)[LayeredFs::SdTreePathCapacity]) {
+              char (&output)[LayeredFs::SdTreePathCapacity], bool* net = nullptr) {
     if (end - begin >= 5 && equals(begin, begin + 5, "sdmc:")) begin += 5;
     // (nx2 fork, experimental) "usb:/..." is a file on a USB drive, kept
-    // with its prefix: only the image reads it (usb_image.hpp).
+    // with its prefix: only the image reads it (usb_image.hpp). With net,
+    // "net:/..." is a file on a PC, kept as "usb:/..." too (the resident
+    // knows one name for an image that HEN serves) and told in *net.
     size_t prefix = 0;
-    if (end - begin >= 4 && equals(begin, begin + 4, "usb:")) prefix = 4;
+    if (net) *net = false;
+    if (end - begin >= 4 && equals(begin, begin + 4, "usb:")) {
+        prefix = 4;
+    } else if (net && end - begin >= 4 && equals(begin, begin + 4, "net:")) {
+        prefix = 4;
+        *net = true;
+    }
     const size_t length = static_cast<size_t>(end - begin);
     if (length <= prefix || begin[prefix] != '/' || length >= sizeof(output))
         return false;
@@ -116,7 +154,12 @@ void parse(const char* text, size_t size, Config* config) {
         bool understood = false;
         if (section == Section::Romfs) {
             if (equals(key, key_end, "image")) {
-                understood = copyPath(value, value_end, config->image);
+                understood = copyPath(value, value_end, config->image,
+                                      &config->image_net);
+            } else if (equals(key, key_end, "net_host")) {
+                // (experimental) the PC that serves image = net:/...
+                understood = parseHost(value, value_end, &config->net_address,
+                                       &config->net_port);
             } else if (equals(key, key_end, "layer")) {
                 understood = copyPath(value, value_end, config->layer);
             } else if (equals(key, key_end, "replace")) {

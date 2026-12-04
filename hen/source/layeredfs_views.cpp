@@ -83,8 +83,12 @@ bool LayeredFsInstallation::describeRomfsImage(
         const Nx2Paths::Config* config = Nx2Paths::forTitle(program_id);
         u64 size = 0;
         *layout = {};
-        if (R_FAILED(UsbImage::open(path, config ? config->usb_urb : 0,
-                                    config ? config->usb_urbs : 0, &size)) ||
+        // (image = net:/...: from a PC, served the same way)
+        const Result opened = config && config->image_net
+            ? UsbImage::openNet(path, config->net_address, config->net_port, &size)
+            : UsbImage::open(path, config ? config->usb_urb : 0,
+                             config ? config->usb_urbs : 0, &size);
+        if (R_FAILED(opened) ||
             R_FAILED(UsbImage::serve(ro_, fs_process_,
                                      plan_.heap_source + UsbMailboxOffset,
                                      plan_.usb_destination)))

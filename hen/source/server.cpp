@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <cstring>
 #include "server.hpp"
-#include "net_probe.hpp"
 #include "log.hpp"
 
 namespace {
@@ -523,9 +522,6 @@ Result HenServer::adoptFilesystemRoot(Handle copied_root) {
     layeredfs_.setFilesystemRoot(fs_root_);
     layeredfs_.setConfig(config_);
     game_.setOverrideButton(config_.hbloader_override_button);
-    // (nx2 fork, experimental) the one-shot network probe, when its trigger
-    // file is on the card
-    if (sm_session_ != INVALID_HANDLE) NetProbe::start(&sm_proxy_, fs_root_);
     return 0;
 }
 
@@ -536,7 +532,6 @@ Result HenServer::adoptServiceManager(Handle copied_session) {
     sm_session_ = copied_session;
     sm_proxy_.setMaster(sm_session_);
     layeredfs_.setServiceManager(sm_session_);
-    if (fs_root_ != INVALID_HANDLE) NetProbe::start(&sm_proxy_, fs_root_);  // (nx2 fork, experimental)
     return 0;
 }
 
