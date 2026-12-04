@@ -29,6 +29,34 @@ dir = /nx2/game/mods/B/romfs      ;  a file in several is taken from the last)
 dir = /nx2/game/saves             ; read by tools; not used by HEN yet
 ```
 
+### Highly experimental: an image on a USB drive or on a PC (branch `nx2-usb-romfs`)
+
+**Try it at your own risk: no warranty, and no responsibility taken for any
+damage or loss.** On this branch `image` may also name a RomFS image that
+isn't on the SD card, read as the game runs:
+
+```ini
+[romfs]
+image = usb:/Game/romfs.bin       ; on a USB drive (FAT32 or exFAT; a file or a folder of parts)
+replace = 1
+
+[romfs]
+image = net:/Game/romfs.bin       ; on a PC of the local network, which serves it
+net_host = 192.168.0.67:28380     ;  (nx2-flow companion's Serve games, or tools/net_image_server.py)
+replace = 1
+```
+
+- It changes **HEN and RO**: HEN asks RO about FS's memory, so
+  `kaihen/bin/hen/main` and `kaihen/bin/ro/main` of this branch go on the card
+  together. The stock RO with this HEN reads images from the SD card only.
+- `usbms/` is the USB mass storage reader (HEN's, and a tool's);
+  `hen/source/net_client.cpp` is the PC's client, over `bsd:u`.
+- `sd:/kaihen/layeredfs/usb-status.txt` says what the last game read from the
+  drive or the PC: how much, how fast, and what failed.
+- The drive must stay in, and the PC must keep serving, while the game runs.
+- The branch `nx2-usb-romfs-autoloader-20261202.1` is the same on
+  SeanHeuc/kaihen `20261202.1`.
+
 Each key is optional; without `dir` lines the loose files still come from
 `romfs/`. A folder that isn't there is skipped. `status.txt` says when the
 last game had an `nx2.ini`, and when some of its lines weren't understood.
