@@ -588,6 +588,88 @@ __attribute__((noinline)) static u32 saveSession(u8* m, u64 size, int user_buffe
     return saveSend(m, size, save_sd, user_buffer);
 }
 
+// ---- the save's size, with the saves on the card ----------------------------
+// The SDK's nn::fs::GetSaveDataSize and ExtendSaveData for the account save
+// don't go to fsp-srv: they go to appletOE (nn::am::GetApplicationFunctions:
+// IApplicationFunctions 26 and 25, with GetSaveDataSizeMax 28), seen in
+// Fallout 4 Anniversary Edition's SDK. AM answers them for the application
+// that runs, the title the game runs in place of: the game is told that
+// title's save size, and growing it is refused past that title's control data.
+// Fallout 4 then said "not enough free space" at every save. With a folder
+// served, the saves are the card's, which has no quota: these are answered
+// here. Its size is at least AM_SIZE_FLOOR, or what the game grew it to; growing
+// is "done", and the title's save is not grown; its largest size is at least
+// AM_SIZE_MAX. 25 and 26 are known by their command and what they bring (an
+// account save's type, then a user id); 28 brings nothing, so it is answered
+// only on the session (and domain object) that 25 or 26 came on.
+#define AM_SIZE_FLOOR (1ll << 30)
+#define AM_SIZE_MAX (4ll << 30)
+static s64 am_data, am_journal;   // the most the game grew its save to
+static u32 am_handle, am_object;  // the IApplicationFunctions that 25 or 26 came on
+
+/// An answer with no domain that carries data after the result.
+static void saveAnswerPlainData(u8* m, u32 result, const u8* raw, u32 n) {
+    zero(m, 0x100);
+    if (n > 0xC0) n = 0xC0;
+    put32(m + 4, 6 + (n + 3) / 4);
+    put32(m + 16, SFCO), put32(m + 24, result);
+    for (u32 k = 0; k < n; k++) m[32 + k] = raw[k];
+}
+
+/// Whether raw (what follows the command's 16 bytes) is an account save's
+/// (type 1, padding, a user id) and the request brings exactly `need` bytes
+/// and no buffer, handle or process id.
+static int amAsked(const u8* m, const u8* raw, const u8* end, int domain, u32 need) {
+    if (domain) {
+        if (raw[-31] || (u32)(raw[-30] | raw[-29] << 8) != 16 + need) return 0;
+    } else if (raw + need > end || raw + need + 16 < end) {
+        return 0;
+    }
+    if ((rd32(m) >> 16) || (rd32(m + 4) >> 31)) return 0;
+    if (raw[0] != 1) return 0;
+    for (u32 k = 1; k < 8; k++)
+        if (raw[k]) return 0;
+    return (rd64(raw + 8) | rd64(raw + 16)) != 0;
+}
+
+static void put64(u8* p, s64 v) { put32(p, (u32)v), put32(p + 4, (u32)((u64)v >> 32)); }
+
+/// A request of IApplicationFunctions about the save's size. 1: answered here.
+__attribute__((noinline)) static int amSizesTry(u8* m, u32 h, const u8* raw, const u8* end, u32 cmd, int domain, u32 object,
+                                                u32* out) {
+    if (save_state != 1 || (cmd != 25 && cmd != 26 && cmd != 28)) return 0;
+    u8 data[16];
+    zero(data, sizeof data);
+    if (cmd == 26 && amAsked(m, raw, end, domain, 0x18)) {  // GetSaveDataSize(type, user id) -> size, journal
+        am_handle = h, am_object = object;
+        saveTake();
+        put64(data, am_data > AM_SIZE_FLOOR ? am_data : AM_SIZE_FLOOR);
+        put64(data + 8, am_journal > AM_SIZE_FLOOR ? am_journal : AM_SIZE_FLOOR);
+        saveGive();
+    } else if (cmd == 25 && amAsked(m, raw, end, domain, 0x28)) {  // ExtendSaveData(type, user id, size, journal) -> s64
+        am_handle = h, am_object = object;
+        const s64 want = (s64)rd64(raw + 0x18), want_journal = (s64)rd64(raw + 0x20);
+        saveTake();
+        if (want > am_data) am_data = want;
+        if (want_journal > am_journal) am_journal = want_journal;
+        saveGive();
+        // (the s64 out, how much more room would be needed: none)
+    } else if (cmd == 28 && am_handle && h == am_handle && object == am_object &&
+               (domain ? (!raw[-31] && (raw[-30] | raw[-29] << 8) == 16) : raw + 16 >= end)) {  // GetSaveDataSizeMax
+        saveTake();
+        put64(data, am_data > AM_SIZE_MAX ? am_data : AM_SIZE_MAX);
+        put64(data + 8, am_journal > AM_SIZE_MAX ? am_journal : AM_SIZE_MAX);
+        saveGive();
+    } else {
+        return 0;
+    }
+    const u32 n = cmd == 25 ? 8 : 16;
+    if (domain) saveAnswerDomain(m, 0, data, n, 0);
+    else saveAnswerPlainData(m, 0, data, n);
+    *out = 0;
+    return 1;
+}
+
 /// A request the SDK sends, looked at for the saves. 1: answered here (*out is
 /// what the system call returns); 0: not the module's.
 __attribute__((noinline)) static int savesTry(u8* m, u64 size, u32 h, int user_buffer, u32* out) {
@@ -612,7 +694,8 @@ __attribute__((noinline)) static int savesTry(u8* m, u64 size, u32 h, int user_b
     u64 lo, hi;
     if (rd32(d) == SFCI) {  // no domain
         const u32 cmd = rd32(d + 8);
-        if ((cmd != 51 && cmd != 53) || !bare || d + 16 + 0x48 > end || d + 16 + 0x48 + 16 < end || !saveAsked(d + 16, &lo, &hi)) return 0;
+        if (cmd != 51 && cmd != 53) return amSizesTry(m, h, d + 16, end, cmd, 0, 0, out);
+        if (!bare || d + 16 + 0x48 > end || d + 16 + 0x48 + 16 < end || !saveAsked(d + 16, &lo, &hi)) return 0;
         const int user = save_state == 1 ? saveUser(lo, hi) : -1;
         const int slot = user < 0 ? -1 : saveSlot(SaveFs, (u8)user, 0);
         if (slot < 0) saveAnswerPlain(m, SAVE_NONE, 0);
@@ -641,8 +724,9 @@ __attribute__((noinline)) static int savesTry(u8* m, u64 size, u32 h, int user_b
         return 1;
     }
     const u32 cmd = rd32(d + 24);
+    if (cmd != 51 && cmd != 53) return amSizesTry(m, h, d + 32, end, cmd, 1, object, out);
     // (in a domain: no object brought, and the header's own count of what follows it: the request's 16 bytes and the 0x48)
-    if ((cmd != 51 && cmd != 53) || !bare || d[1] || (d[2] | d[3] << 8) != 0x58 || d + 32 + 0x48 > end || !saveAsked(d + 32, &lo, &hi)) return 0;
+    if (!bare || d[1] || (d[2] | d[3] << 8) != 0x58 || d + 32 + 0x48 > end || !saveAsked(d + 32, &lo, &hi)) return 0;
     const int user = save_state == 1 ? saveUser(lo, hi) : -1;
     const int slot = user < 0 ? -1 : saveSlot(SaveFs, (u8)user, 0);
     if (slot < 0) saveAnswerDomain(m, SAVE_NONE, 0, 0, 0);
