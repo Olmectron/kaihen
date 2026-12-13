@@ -49,6 +49,7 @@ static u8 dlc[DLC_SIZE];
 static char opened_path[0x301];
 static u32 closed_handles[16], closed_count;
 static u32 aoc_requests, fsp_requests;  // (what reached the real services)
+static int fsp_denies_device;           // (the title lacks DeviceSaveData: a device save's open is refused for it)
 static int aoc_domain;                  // (the real aoc:u made a domain: its manager is object 7)
 
 /// An answer as the system's services make it: result, data, a copy handle and a move handle (or an object, in a domain).
@@ -163,6 +164,10 @@ static Result server(u8* m, u32 h) {
         return 0;
     case H_FSP:
         fsp_requests++;
+        if (cmd == 51 && raw[8 + 0x20] == 3 && fsp_denies_device) {
+            serve(m, domain, 0x320002, NULL, 0, 0, 0, 0);
+            return 0;
+        }
         serve(m, domain, 0x8888, NULL, 0, 0, 0, 0);
         return 0;
     }
@@ -340,6 +345,50 @@ static u32 openData(u8* m, u32 object, u64 id, u32* result) {
     return object ? res.objects[0] : res.move_handles ? res.move_handles[0] : 0;
 }
 
+/// fsp-srv 51 (open a save) for a kind (1 an account's, 3 the device's), a program and a user; its result.
+static u32 openSave(u8* m, u32 object, u8 kind, u64 program, u64 user) {
+    u8 in[0x48] = {0};
+    in[0] = 1;  // (the user's space)
+    memcpy(in + 8, &program, 8), memcpy(in + 16, &user, 8);
+    in[8 + 0x20] = kind;
+    make(m, object, 51, in, sizeof in, NULL, 0, 0);
+    CHECK(send(m, H_FSP) == 0);
+    CmifResponse res;
+    return answered(m, object != 0, 0, &res);
+}
+
+static void testDevice(void) {
+    u8* m = tls_image;
+    u64 rr[8];
+    const u32 before = fsp_requests;
+    // the title may open it: its own answer
+    fsp_denies_device = 0;
+    CHECK(openSave(m, 0, 3, 0, 0) == 0x8888);
+    // the title may not: "not there", in and out of a domain, from either system call
+    fsp_denies_device = 1;
+    CHECK(openSave(m, 0, 3, 0, 0) == 0x7D402);
+    CHECK(openSave(m, 5, 3, 0, 0) == 0x7D402);
+    CHECK(openSave(m, 0, 3, 0x0100123000010000ull, 0) == 0x7D402);
+    {
+        u8 in[0x48] = {0};
+        in[0] = 1, in[8 + 0x20] = 3;
+        make(user_buffer, 0, 51, in, sizeof in, NULL, 0, 0);
+    }
+    rr[0] = (u64)(uintptr_t)user_buffer, rr[1] = 0x100, rr[2] = H_FSP;
+    standinSvc(rr, 0x22);
+    {
+        CmifResponse res;
+        CHECK(rr[0] == 0 && answered(user_buffer, 0, 0, &res) == 0x7D402);
+    }
+    // not the game's device save: left as the system answers
+    CHECK(openSave(m, 0, 3, 0x0100999000010000ull, 0) == 0x320002);
+    CHECK(openSave(m, 0, 3, 0, 1) == 0x320002);
+    CHECK(openSave(m, 0, 1, 0, 1) == 0x8888);
+    CHECK(fsp_requests == before + 8);
+    fsp_denies_device = 0;
+    printf("the device's save, refused for the title\n");
+}
+
 static u32 usedStorages(void) {
     u32 n = 0;
     for (u32 k = 0; k < AOC_STORAGES; k++) n += aoc_storages[k].used;
@@ -440,6 +489,8 @@ int main(void) {
         standinSvc(rr, 0x21);
     }
     CHECK(aocSessionFind(H_AOC, &r) >= 0 && r == 0);
+
+    testDevice();
 
     printf(failures ? "aoc test: %d FAILED\n" : "aoc test: PASS\n", failures);
     return failures != 0;

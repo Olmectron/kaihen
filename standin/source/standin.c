@@ -1025,6 +1025,60 @@ __attribute__((noinline)) static u32 aocStorageSession(u8* m, u64 size, int user
     return aocStorage(m, size, user_buffer, slot, d, 0);
 }
 
+// ---- the device's save, where the title may not open one ----------------------
+// A game may open its device save (fsp-srv 51 or 53, the user's space, kind 3,
+// no user) even when it has none (its control data giving it no size): on its
+// own console it is told "not there" (2002-1002), and goes on. A title that
+// doesn't have the file system's DeviceSaveData permission is told "permission
+// denied" (2002-6400) instead, and such a game aborts as it starts. That answer
+// is made the console's "not there" here: the request is sent as it is, so a
+// title that may open it gets its own answer.
+#define FS_DENIED 0x320002u  // 2002-6400, the file system's "permission denied"
+
+/// Whether the 0x48 bytes of an open-save request ask for the game's device save.
+static int deviceAsked(const u8* raw) {
+    const u8* attr = raw + 8;
+    const u64 program = rd64(attr);
+    return raw[0] == 1 && attr[0x20] == 3 && !(rd64(attr + 8) | rd64(attr + 16)) &&
+           (!program || program == standinSaves.title || program == standinAoc.title);
+}
+
+/// A request that opens the device save, sent; a refusal for the permission
+/// made "not there". 1: done here (*out is what the system call returns).
+__attribute__((noinline)) static int deviceTry(u8* m, u64 size, u32 h, int user_buffer, u32* out) {
+    const u32 type = rd32(m) & 0xFFFF;
+    if (type != 4 && type != 6) return 0;
+    HipcParsedRequest req = hipcParseRequest(m);
+    u8* d = saveData(m, &req);
+    const u8* end = (const u8*)req.data.data_words + 4 * req.meta.num_data_words;
+    if (end > m + (user_buffer ? size : 0x100) || d + 16 > end) return 0;
+    if ((rd32(m) >> 16) || (rd32(m + 4) >> 31)) return 0;  // (it brings nothing but its numbers)
+    int domain;
+    if (rd32(d) == SFCI) {
+        const u32 cmd = rd32(d + 8);
+        if ((cmd != 51 && cmd != 53) || d + 16 + 0x48 > end || !deviceAsked(d + 16)) return 0;
+        domain = 0;
+    } else {
+        if (d[0] != 1 || d + 32 + 0x48 > end || rd32(d + 16) != SFCI) return 0;
+        const u32 cmd = rd32(d + 24);
+        if ((cmd != 51 && cmd != 53) || !deviceAsked(d + 32)) return 0;
+        domain = 1;
+    }
+    const u32 rc = sendReal(m, size, h, user_buffer);
+    *out = rc;
+    if (rc) return 1;
+    // the answer's result: right after its "SFCO" (in a domain, after the domain's 16 bytes)
+    for (u32 at = 8; at + 12 <= 0x40; at += 4) {
+        if (rd32(m + at) != SFCO) continue;
+        if (rd32(m + at + 8) == FS_DENIED) {
+            if (domain) saveAnswerDomain(m, SAVE_NONE, 0, 0, 0);
+            else saveAnswerPlain(m, SAVE_NONE, 0);
+        }
+        break;
+    }
+    return 1;
+}
+
 /// A request the SDK sends, looked at for the add-on content. 1: answered here (*out is what the system call returns); 0: not
 /// the module's.
 __attribute__((noinline)) static int aocTry(u8* m, u64 size, u32 h, int user_buffer, u32* out) {
@@ -1125,6 +1179,7 @@ __attribute__((visibility("hidden"))) void standinSvc(u64* r, u32 n) {
         u32 saved = 0;
         if (STOOD_HANDLE(h)) r[0] = standinAnswer(tls(), h);
         else if (aocTry(tls(), 0x100, h, 0, &saved)) r[0] = saved;
+        else if (deviceTry(tls(), 0x100, h, 0, &saved)) r[0] = saved;
         else if (savesTry(tls(), 0x100, h, 0, &saved)) r[0] = saved;
         else r[0] = sendReal(tls(), 0x100, h, 0);
         return;
@@ -1135,6 +1190,7 @@ __attribute__((visibility("hidden"))) void standinSvc(u64* r, u32 n) {
         u32 saved = 0;
         if (STOOD_HANDLE(h)) r[0] = standinAnswer(m, h);
         else if (r[1] >= 0x100 && aocTry(m, r[1], h, 1, &saved)) r[0] = saved;
+        else if (r[1] >= 0x100 && deviceTry(m, r[1], h, 1, &saved)) r[0] = saved;
         else if (r[1] >= 0x100 && savesTry(m, r[1], h, 1, &saved)) r[0] = saved;
         else r[0] = sendReal(m, r[1], h, 1);
         return;
