@@ -1,0 +1,446 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// (nx2 fork) A host test of the stand-in module's add-on content: the module's code (source/standin.c, included) is given the
+// requests a game's SDK sends (made with libounce's own CMIF/HIPC builders, with and without a domain), and the system calls
+// it makes go to small servers here (sm, aoc:u, fsp-srv, RO, HEN, the SD card and a file on it). Each answer the game gets is
+// read back with libounce's own parser. Run by tests/run.sh.
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define standinInit standinInit_unused
+#include "../source/standin.c"
+#undef standinInit
+
+static int failures;
+#define CHECK(c)                                                                     \
+    do {                                                                             \
+        if (!(c)) printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c), failures++;    \
+    } while (0)
+
+// ---- what hooks.s and the SDK would have -------------------------------------------------------
+void standinEntry16(void) {}
+void standinEntry12(void) {}
+void standinEntry17(void) {}
+void standinEntry18(void) {}
+void standinEntry21(void) {}
+void standinEntry22(void) {}
+u32 standinTrampolines[64 * 4];
+
+enum {
+    H_SM_GAME = 0x1001, H_AOC = 0x1002, H_FSP = 0x1003, H_RO = 0x1004, H_HEN = 0x1005, H_ROOT = 0x1006, H_SD = 0x1007,
+    H_FILE = 0x1008, H_AOC_COPY = 0x1009,
+};
+Result nnSmInitialize(void) __asm__("_ZN2nn2sm10InitializeEv");
+void nnSmFinalize(void) __asm__("_ZN2nn2sm8FinalizeEv");
+Result nnSmGetServiceHandle(Handle* out, const char* name, size_t length) __asm__("_ZN2nn2sm16GetServiceHandleEPNS_3svc6HandleEPKcm");
+Result nnSmInitialize(void) { return 0; }
+void nnSmFinalize(void) {}
+Result nnSmGetServiceHandle(Handle* out, const char* name, size_t length) {
+    *out = (length == 6 && !memcmp(name, "ldr:ro", 6)) ? H_RO : 0;
+    return *out ? 0 : 0x1015;
+}
+
+static u8 tls_image[0x200] __attribute__((aligned(16)));
+void* armGetTls(void) { return tls_image; }
+
+// ---- the servers ---------------------------------------------------------------------------------
+#define DLC_SIZE 4752
+static u8 dlc[DLC_SIZE];
+static char opened_path[0x301];
+static u32 closed_handles[16], closed_count;
+static u32 aoc_requests, fsp_requests;  // (what reached the real services)
+static int aoc_domain;                  // (the real aoc:u made a domain: its manager is object 7)
+
+/// An answer as the system's services make it: result, data, a copy handle and a move handle (or an object, in a domain).
+static void serve(u8* m, int domain, u32 result, const void* raw, u32 raw_size, u32 copy, u32 move, u32 object) {
+    memset(m, 0, 0x100);
+    u32 o = 8;
+    if (copy || move) {
+        put32(m + 8, (copy ? 1u : 0) << 1 | (move ? 1u : 0) << 5);
+        o = 12;
+        if (copy) put32(m + o, copy), o += 4;
+        if (move) put32(m + o, move), o += 4;
+    }
+    u8* start = m + ((o + 15) & ~15u);
+    u8* d = start;
+    if (domain) put32(d, object ? 1 : 0), d += 16;
+    put32(d, SFCO), put32(d + 8, result), d += 16;
+    memcpy(d, raw, raw_size), d += raw_size;
+    if (domain && object) put32(d, object), d += 4;
+    put32(m + 4, ((copy || move) ? 0x80000000u : 0) | (16 + (u32)(d - start)) / 4);
+}
+
+/// The request's command and its data (after "SFCI"); in a domain, its object.
+static u32 asked(u8* m, const u8** raw, u32* object, int* domain) {
+    const HipcParsedRequest req = hipcParseRequest(m);
+    u8* d = (u8*)cmifGetAlignedDataStart(req.data.data_words, m);
+    *domain = rd32(d) != SFCI;
+    *object = *domain ? rd32(d + 4) : 0;
+    if (*domain) d += 16;
+    *raw = d + 16;
+    return rd32(d + 8);
+}
+
+static Result server(u8* m, u32 h) {
+    const u8* raw;
+    u32 object;
+    int domain;
+    const u32 type = rd32(m) & 0xFFFF;
+    if (getenv("AOC_TEST_TRACE")) printf("  request on %x, type %u\n", h, type);
+    if (type == 2) return 0;  // (a session closed)
+    const u32 cmd = asked(m, &raw, &object, &domain);
+    if (h == H_SM_GAME && type == 17) {  // (TIPC: the name right after the header, the answer's result after its handle)
+        const u32 handle = !memcmp(m + 8, "aoc:u", 6) ? H_AOC : H_FSP;
+        memset(m, 0, 0x100);
+        put32(m + 4, 0x80000000u | 3), put32(m + 8, 1u << 5), put32(m + 12, handle);
+        return 0;
+    }
+    if (type == 5 && cmd == 3) {  // QueryPointerBufferSize (serviceCreate asks it)
+        const u16 size = 0x800;
+        serve(m, 0, 0, &size, 2, 0, 0, 0);
+        return 0;
+    }
+    switch (h) {
+    case H_SM_GAME: {  // GetServiceHandle(name): aoc:u, fsp-srv
+        char name[9] = {0};
+        memcpy(name, raw, 8);
+        serve(m, 0, 0, NULL, 0, 0, !strcmp(name, "aoc:u") ? H_AOC : H_FSP, 0);
+        return 0;
+    }
+    case H_RO:
+        serve(m, 0, 0, NULL, 0, cmd == KaihenRoCommand_GetHomebrewSession ? H_HEN : 0, 0, 0);
+        return 0;
+    case H_HEN:
+        serve(m, 0, 0, NULL, 0, H_ROOT, 0, 0);
+        return 0;
+    case H_ROOT:
+        CHECK(cmd == 18);
+        serve(m, 0, 0, NULL, 0, 0, H_SD, 0);
+        return 0;
+    case H_SD: {
+        CHECK(cmd == 8);
+        const HipcParsedRequest req = hipcParseRequest(m);
+        CHECK(req.meta.num_send_statics == 1);
+        snprintf(opened_path, sizeof opened_path, "%s", (const char*)hipcGetStaticAddress(&req.data.send_statics[0]));
+        CHECK(rd32(raw) == FsOpenMode_Read);
+        serve(m, 0, 0, NULL, 0, 0, H_FILE, 0);
+        return 0;
+    }
+    case H_FILE: {
+        if (cmd == 4) {
+            const u64 size = DLC_SIZE;
+            serve(m, 0, 0, &size, 8, 0, 0, 0);
+            return 0;
+        }
+        CHECK(cmd == 0);
+        CHECK(type == 4 && !domain);
+        const HipcParsedRequest req = hipcParseRequest(m);
+        CHECK(req.meta.num_recv_buffers == 1 && req.meta.num_send_buffers == 0);
+        u8* to = hipcGetBufferAddress(&req.data.recv_buffers[0]);
+        const u64 room = hipcGetBufferSize(&req.data.recv_buffers[0]);
+        const s64 offset = (s64)rd64(raw + 8), size = (s64)rd64(raw + 16);
+        CHECK(rd32(raw) == 0);
+        CHECK((u64)size <= room && offset >= 0 && offset + size <= DLC_SIZE);
+        memcpy(to, dlc + offset, (size_t)size);
+        const u64 got = (u64)size;
+        serve(m, 0, 0, &got, 8, 0, 0, 0);
+        return 0;
+    }
+    case H_AOC:
+    case H_AOC_COPY:
+        aoc_requests++;
+        if (type == 5 && cmd == 0) {  // ConvertCurrentObjectToDomain
+            const u32 id = 7;
+            aoc_domain = 1;
+            serve(m, 0, 0, &id, 4, 0, 0, 0);
+            return 0;
+        }
+        if (type == 5 && cmd == 2) {  // CloneCurrentObject
+            serve(m, 0, 0, NULL, 0, 0, H_AOC_COPY, 0);
+            return 0;
+        }
+        serve(m, aoc_domain && type != 5, 0x7777, NULL, 0, 0, 0, 0);
+        return 0;
+    case H_FSP:
+        fsp_requests++;
+        serve(m, domain, 0x8888, NULL, 0, 0, 0, 0);
+        return 0;
+    }
+    printf("FAIL: a request on handle %x, which no server here has\n", h);
+    failures++;
+    return 0xE401;
+}
+
+Result svcSendSyncRequest(Handle h) { return server(tls_image, h); }
+Result svcSendSyncRequestWithUserBuffer(void* m, u64 size, Handle h) {
+    CHECK(size >= 0x100);
+    return server(m, h);
+}
+Result svcCloseHandle(Handle h) {
+    if (closed_count < 16) closed_handles[closed_count++] = h;
+    return 0;
+}
+Result svcGetInfo(u64* out, u32 id0, Handle handle, u64 id1) {
+    (void)id1;
+    CHECK(id0 == InfoType_ProgramId && handle == CUR_PROCESS_HANDLE);
+    *out = 0x0400abc000020000ull;  // (the title the game runs in place of)
+    return 0;
+}
+void svcSleepThread(s64 ns) { (void)ns; }
+Result svcQueryMemory(MemoryInfo* info, u32* page, u64 addr) {
+    (void)info, (void)page, (void)addr;
+    return 0xE401;
+}
+void NX_NORETURN svcExitProcess(void) { abort(); }
+Result svcClearEvent(Handle h) { return h ? 0 : 0xE401; }
+Result svcResetSignal(Handle h) { return h ? 0 : 0xE401; }
+Result svcWaitSynchronization(s32* index, const Handle* handles, s32 count, u64 timeout) {
+    (void)handles, (void)count, (void)timeout;
+    *index = -1;
+    return 0xEA01;
+}
+
+// ---- the game's side -----------------------------------------------------------------------------
+static u8 user_buffer[0x400] __attribute__((aligned(16)));
+
+/// The request in the message buffer sent as the game's SDK sends it (through the module's patched call); what the call says.
+static u32 send(u8* m, u32 h) {
+    u64 r[8] = {0};
+    if (m == tls_image) {
+        r[0] = h;
+        standinSvc(r, 0x21);
+    } else {
+        r[0] = (u64)(uintptr_t)m, r[1] = sizeof user_buffer, r[2] = h;
+        standinSvc(r, 0x22);
+    }
+    return (u32)r[0];
+}
+static void closeHandle(u32 h) {
+    u64 r[8] = {h};
+    standinSvc(r, 0x16);
+    CHECK(r[0] == 0);
+}
+
+/// A request to object (0: no domain), command cmd, with raw data and, when out is given, a buffer to receive into.
+static CmifRequest make(u8* m, u32 object, u32 cmd, const void* raw, u32 raw_size, void* out, u32 out_size, int pid) {
+    memset(m, 0, 0x100);
+    CmifRequestFormat fmt = {.object_id = object, .request_id = cmd, .data_size = raw_size, .num_out_buffers = out ? 1 : 0,
+                             .send_pid = pid};
+    CmifRequest req = cmifMakeRequest(m, fmt);
+    if (raw_size) memcpy(req.data, raw, raw_size);
+    if (out) cmifRequestOutBuffer(&req, out, out_size, HipcBufferMode_Normal);
+    return req;
+}
+static Result answered(u8* m, int domain, u32 raw_size, CmifResponse* res) { return cmifParseResponse(res, m, domain, raw_size); }
+
+static u32 getService(u8* m, const char* name) {
+    u64 n = 0;
+    memcpy(&n, name, strlen(name));
+    make(m, 0, 1, &n, 8, NULL, 0, 0);
+    CHECK(send(m, H_SM_GAME) == 0);
+    CmifResponse res;
+    CHECK(answered(m, 0, 0, &res) == 0);
+    return res.move_handles ? res.move_handles[0] : 0;
+}
+
+static void testManager(u8* m, u32 h, u32 object, const char* how) {
+    printf("aoc:u %s\n", how);
+    const int domain = object != 0;
+    CmifResponse res;
+    const u32 before = aoc_requests;
+    const u64 pid = 0;
+    make(m, object, 2, &pid, 8, NULL, 0, 1);  // CountAddOnContent
+    CHECK(send(m, h) == 0 && answered(m, domain, 4, &res) == 0 && rd32(res.data) == 1);
+    s32 list[16];
+    memset(list, 0xEE, sizeof list);
+    const struct {
+        s32 offset, count;
+        u64 pid;
+    } want = {0, 16, 0};
+    make(m, object, 3, &want, sizeof want, list, sizeof list, 1);  // ListAddOnContent
+    CHECK(send(m, h) == 0 && answered(m, domain, 4, &res) == 0 && rd32(res.data) == 1 && list[0] == 1 && list[1] == (s32)0xEEEEEEEE);
+    const struct {
+        s32 offset, count;
+        u64 pid;
+    } past = {1, 16, 0};
+    make(m, object, 3, &past, sizeof past, list, sizeof list, 1);
+    CHECK(send(m, h) == 0 && answered(m, domain, 4, &res) == 0 && rd32(res.data) == 0);
+    make(m, object, 5, &pid, 8, NULL, 0, 1);  // GetAddOnContentBaseId
+    CHECK(send(m, h) == 0 && answered(m, domain, 8, &res) == 0 && rd64(res.data) == 0x0100123000011000ull);
+    const u64 game = 0x0100123000010000ull, other = 0x0100000000001000ull;
+    make(m, object, 4, &game, 8, NULL, 0, 0);  // GetAddOnContentBaseIdByApplicationId, the game's
+    CHECK(send(m, h) == 0 && answered(m, domain, 8, &res) == 0 && rd64(res.data) == 0x0100123000011000ull);
+    const struct {
+        s32 index, pad;
+        u64 pid;
+    } prepare = {1, 0, 0};
+    make(m, object, 7, &prepare, sizeof prepare, NULL, 0, 1);  // PrepareAddOnContent
+    CHECK(send(m, h) == 0 && answered(m, domain, 0, &res) == 0);
+    make(m, object, 8, NULL, 0, NULL, 0, 0);  // GetAddOnContentListChangedEvent
+    CHECK(send(m, h) == 0 && answered(m, domain, 0, &res) == 0 && res.copy_handles && STOOD_HANDLE(res.copy_handles[0]));
+    const u32 event = res.copy_handles[0];
+    make(m, object, 10, &pid, 8, NULL, 0, 1);  // GetAddOnContentListChangedEventWithProcessId
+    CHECK(send(m, h) == 0 && answered(m, domain, 0, &res) == 0 && res.copy_handles && STOOD_HANDLE(res.copy_handles[0]));
+    make(m, object, 50, NULL, 0, NULL, 0, 0);  // CheckAddOnContentMountStatus
+    CHECK(send(m, h) == 0 && answered(m, domain, 0, &res) == 0);
+    CHECK(aoc_requests == before);  // (none of those reached the service)
+    // the event never signals: a wait on it alone runs out; clear and close are done
+    u64 r[8] = {0, (u64)(uintptr_t)&event, 1, 1000};
+    standinSvc(r, 0x18);
+    CHECK((u32)r[0] == 0xEA01);
+    u64 c[8] = {event};
+    standinSvc(c, 0x12);
+    CHECK(c[0] == 0);
+    closeHandle(event);
+    // the service's own: another program's id, and a command the module doesn't answer
+    make(m, object, 4, &other, 8, NULL, 0, 0);
+    CHECK(send(m, h) == 0 && answered(m, domain, 8, &res) == 0x7777);
+    make(m, object, 9, NULL, 0, NULL, 0, 0);  // GetAddOnContentLostErrorCode
+    CHECK(send(m, h) == 0 && answered(m, domain, 0, &res) == 0x7777);
+    CHECK(aoc_requests == before + 2);
+}
+
+/// The storage of an add-on: its size, reads of it whole and in part, past its end, and flush.
+static void testStorage(u8* m, u32 h, u32 object, const char* how) {
+    printf("storage %s\n", how);
+    const int domain = object != 0;
+    CmifResponse res;
+    make(m, object, 4, NULL, 0, NULL, 0, 0);  // GetSize
+    CHECK(send(m, h) == 0 && answered(m, domain, 8, &res) == 0 && rd64(res.data) == DLC_SIZE);
+    static u8 got[DLC_SIZE + 64];
+    const struct {
+        s64 offset, size;
+    } whole = {0, DLC_SIZE}, part = {1000, 77}, past = {DLC_SIZE - 10, 20}, none = {DLC_SIZE, 0};
+    memset(got, 0, sizeof got);
+    make(m, object, 0, &whole, sizeof whole, got, sizeof got, 0);
+    CHECK(send(m, h) == 0 && answered(m, domain, 0, &res) == 0 && !memcmp(got, dlc, DLC_SIZE));
+    memset(got, 0, sizeof got);
+    make(m, object, 0, &part, sizeof part, got, 77, 0);
+    CHECK(send(m, h) == 0 && answered(m, domain, 0, &res) == 0 && !memcmp(got, dlc + 1000, 77) && !got[77]);
+    make(m, object, 0, &part, sizeof part, got, 76, 0);  // (a buffer too small)
+    CHECK(send(m, h) == 0 && answered(m, domain, 0, &res) == AOC_RANGE);
+    make(m, object, 0, &past, sizeof past, got, sizeof got, 0);
+    CHECK(send(m, h) == 0 && answered(m, domain, 0, &res) == AOC_RANGE);
+    make(m, object, 0, &none, sizeof none, got, sizeof got, 0);
+    CHECK(send(m, h) == 0 && answered(m, domain, 0, &res) == 0);
+    make(m, object, 2, NULL, 0, NULL, 0, 0);  // Flush
+    CHECK(send(m, h) == 0 && answered(m, domain, 0x40, &res) == 0);
+}
+
+static u32 openData(u8* m, u32 object, u64 id, u32* result) {
+    const struct {
+        u8 storage, pad[7];
+        u64 id;
+    } in = {0, {0}, id};
+    make(m, object, 202, &in, sizeof in, NULL, 0, 0);
+    CHECK(send(m, H_FSP) == 0);
+    CmifResponse res;
+    *result = answered(m, object != 0, 0, &res);
+    if (*result) return 0;
+    return object ? res.objects[0] : res.move_handles ? res.move_handles[0] : 0;
+}
+
+static u32 usedStorages(void) {
+    u32 n = 0;
+    for (u32 k = 0; k < AOC_STORAGES; k++) n += aoc_storages[k].used;
+    return n;
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    for (u32 k = 0; k < DLC_SIZE; k++) dlc[k] = (u8)(k * 7 + (k >> 8));
+    // what the menu writes into the module
+    static const char dir[] = "/nx2-flow/games/Some Game/aoc";
+    memcpy((char*)standinAoc.dir, dir, sizeof dir);
+    standinAoc.title = 0x0100123000010000ull;
+    standinAoc.count = 1;
+    standinAoc.indexes[0] = 1;
+
+    // with no list, nothing is the module's
+    u8* m = tls_image;
+    CHECK(!aoc_state);
+    u32 r = 0;
+    make(m, 0, 2, NULL, 0, NULL, 0, 0);
+    CHECK(!aocTry(m, 0x100, H_AOC, 0, &r));
+
+    aocOpen();
+    CHECK(aoc_state == 1 && save_sd == H_SD && aoc_count == 1);
+    CHECK(aoc_donor_base == 0x0400abc000021000ull && aoc_base == 0x0100123000011000ull);
+
+    // the SDK gets aoc:u from sm (CMIF), and its requests are answered
+    const u32 aoc = getService(m, "aoc:u");
+    CHECK(aoc == H_AOC && aocSessionFind(H_AOC, &r) >= 0);
+    testManager(m, aoc, 0, "with no domain, in the thread's buffer");
+    testManager(user_buffer, aoc, 0, "with no domain, in a buffer of the SDK's");
+
+    // fsp-srv: the add-on's storage (no domain), then by the title's base
+    u32 result;
+    const u32 storage = openData(m, 0, 0x0100123000011001ull, &result);
+    CHECK(!result && AOC_HANDLE(storage));
+    CHECK(!strcmp(opened_path, "/nx2-flow/games/Some Game/aoc/0100123000011001/romfs.bin"));
+    testStorage(m, storage, 0, "as a session, in the thread's buffer");
+    testStorage(user_buffer, storage, 0, "as a session, in a buffer of the SDK's");
+    const u32 by_title = openData(m, 0, 0x0400abc000021001ull, &result);
+    CHECK(!result && AOC_HANDLE(by_title) && by_title != storage);
+    CHECK(usedStorages() == 2);
+    closeHandle(storage), closeHandle(by_title);
+    CHECK(usedStorages() == 0);
+    // (the file is opened once)
+    opened_path[0] = 0;
+    const u32 again = openData(m, 0, 0x0100123000011001ull, &result);
+    CHECK(!result && AOC_HANDLE(again) && !opened_path[0]);
+    closeHandle(again);
+
+    // others are fsp-srv's: the system's data, another index, another game's
+    const u32 fsp_before = fsp_requests;
+    openData(m, 0, 0x0100000000000806ull, &result);
+    CHECK(result == 0x8888);
+    openData(m, 0, 0x0100123000011002ull, &result);
+    CHECK(result == 0x8888);
+    openData(m, 0, 0x0100123000012001ull, &result);
+    CHECK(result == 0x8888);
+    openData(m, 5, 0x0100000000000806ull, &result);
+    CHECK(result == 0x8888);
+    CHECK(fsp_requests == fsp_before + 4);
+
+    // fsp-srv as a domain (the SDK's own fsp-srv object is 5): the storage is an object of the module's
+    const u32 object = openData(m, 5, 0x0100123000011001ull, &result);
+    CHECK(!result && AOC_OBJECT(object));
+    testStorage(m, H_FSP, object, "in a domain");
+    testStorage(user_buffer, H_FSP, object, "in a domain, in a buffer of the SDK's");
+    cmifMakeCloseRequest(m, object);
+    CHECK(send(m, H_FSP) == 0 && usedStorages() == 0);
+    CHECK(fsp_requests == fsp_before + 4);
+
+    // aoc:u made a domain (its manager is object 7), copied, and closed
+    cmifMakeControlRequest(m, 0, 0);  // ConvertCurrentObjectToDomain
+    CHECK(send(m, aoc) == 0 && aocSessionFind(H_AOC, &r) >= 0 && r == 7);
+    testManager(m, aoc, 7, "as a domain");
+    const u32 before = aoc_requests;
+    u64 pid = 0;
+    make(m, 8, 2, &pid, 8, NULL, 0, 1);  // (another object of that domain: the service's)
+    CmifResponse res;
+    CHECK(send(m, aoc) == 0 && answered(m, 1, 0, &res) == 0x7777 && aoc_requests == before + 1);
+    cmifMakeControlRequest(m, 2, 0);  // CloneCurrentObject
+    CHECK(send(m, aoc) == 0 && aocSessionFind(H_AOC_COPY, &r) >= 0 && r == 7);
+    testManager(m, H_AOC_COPY, 7, "as a copy of the domain");
+    closeHandle(H_AOC_COPY);
+    CHECK(aocSessionFind(H_AOC_COPY, &r) < 0);
+    closeHandle(aoc);
+    CHECK(aocSessionFind(H_AOC, &r) < 0);
+    make(m, 7, 2, &pid, 8, NULL, 0, 1);  // (closed: a later session of the same number isn't the module's)
+    CHECK(send(m, aoc) == 0 && answered(m, 1, 0, &res) == 0x7777);
+
+    // sm in its shorter form (TIPC, as newer SDKs ask it): the session is seen too
+    memset(m, 0, 0x100);
+    put32(m, 17), put32(m + 4, 2);
+    memcpy(m + 8, "aoc:u\0\0\0", 8);
+    {
+        u64 rr[8] = {H_SM_GAME};
+        standinSvc(rr, 0x21);
+    }
+    CHECK(aocSessionFind(H_AOC, &r) >= 0 && r == 0);
+
+    printf(failures ? "aoc test: %d FAILED\n" : "aoc test: PASS\n", failures);
+    return failures != 0;
+}

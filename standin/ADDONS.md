@@ -13,27 +13,30 @@ holds only the differences, BKTR, against the base). The latest update carries e
 
 ## Add-on content (DLC)
 
-A Switch game asks for its add-on content through `aoc:u` (how many, which indexes) and reads each one's RomFS with `fsp-srv`
-`OpenDataStorageByDataId` (its id is the base's + 0x1000 + index). A game run in another title's place gets that title's
-installed add-on content, or none.
+A Switch game asks for its add-on content through `aoc:u` (how many, which indexes, the first id) and reads each one's RomFS
+with `fsp-srv` `OpenDataStorageByDataId` (202; its id is the base's + index, the base being the game's id + 0x1000). A game run
+in another title's place gets that title's installed add-on content, or none.
 
-The plan, in the stand-in module (it already sees every request the game's SDK sends):
+**Done** in the stand-in module (`source/standin.c`, "the game's add-on content on the SD card"); answers checked on a PC by
+`tests/aoc_test.c` (`sh tests/run.sh <libounce>`). The format is the one nx2-flow's game loader and the companion's Unpack use:
+`<game folder>/aoc/<16-digit title id>/romfs.bin`, one decrypted RomFS per add-on (not in parts). As with the saves, the
+module is told by the tool that installs it, in its own file rather than `nx2.ini`: after the mark `NX2STANDIN-AOC1`, 0x200
+bytes of the game's `aoc` folder (an SD path), the game's id, a count, a word, then up to 1024 indexes (u16, in order). The tool
+lists the folder (nx2-flow's `aoc_listed`, `menu/source/lfs/lfs_core.h`).
 
-1. `nx2.ini` lists the add-on content: `[aoc]` with `<index> = <path>` lines, each an extracted RomFS image (`romfs.bin` of
-   that DLC).
-2. `aoc:u` (count, list, base id, prepare) is answered with those indexes; its "list changed" event never signals.
-3. `OpenDataStorageByDataId` for one of those ids is answered with a storage of the module's own, whose reads are reads of
-   that file on the SD card (through HEN's full-access session, as in `SAVES.md`).
+- `aoc:u`: its session is seen as SM gives it (and as it is made a domain or copied). Count (2, and 0 by id), list (3, 1),
+  base id (5, 4: the game's), prepare (7, 6), mounted, unmounted and mount status (11, 12, 50) are answered; "the list changed"
+  (8, 10) is an event of the module's that never signals. The rest goes to the service. Command ids checked in the SDKs at
+  hand: a Switch 1 game's (its loader log: 8, 3, 7, 5) and SDK 20/22's names (also `UpdateCachedList`,
+  `SetupHostAddOnContent`, `GetRegisteredAddOnContentPath`, left to the service).
+- `OpenDataStorageByDataId` for one of the listed ids (by the game's base or the title's) is answered with a storage of the
+  module's own (a handle `0x51xxxxxx`, or an object `0x4E41xxxx` in a domain). Its reads are sent to the file on the SD card
+  (through HEN's session, as in `SAVES.md`) as the file's reads, straight into the game's buffer; its size is the file's.
+  Each file is opened once, at its first storage.
+- With no list (no `aoc/` folder, or the tool's option off), nothing changes: the title's add-on content, as before.
 
-Every DLC is then one file; the count is up to the game.
-
-On **Switch 2**, a native game's add-on content comes in the same NUP as the game (package kind 2). The same answers apply:
-the tool lists each package's RomFS image in `[aoc]`. A Switch 2 game reads add-on content through the same two services.
-
-What has to be checked on a console first (the same as for saves):
-
-- that a game module gets HEN's session and the SD card;
-- the `aoc:u` commands of the SDKs at hand.
+On **Switch 2**, a native game's add-on content comes in the same NUP as the game (package kind 2); the same answers apply
+once the tool lists each package's RomFS image. Not tried on a console yet.
 
 ## Containers (NSP, XCI, NUP) without extracting
 
