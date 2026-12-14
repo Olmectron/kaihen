@@ -73,6 +73,10 @@ static void put32(u8* p, u32 v) {
 static void zero(u8* p, u32 n) {
     for (u32 k = 0; k < n; k++) p[k] = 0;
 }
+/// A result's own number: its module and description. Newer systems fill the
+/// bits above them too (the file system's refusal of a device save came as
+/// 0x87B20002 on 23.0.1, 2002-6400 in its low 22 bits).
+#define RESULT_VALUE(r) ((u32)(r) & 0x3FFFFFu)
 static int starts(const char* n, const char* with) {
     for (; *with; n++, with++)
         if (*n != *with) return 0;
@@ -112,6 +116,8 @@ static void stoodSet(u32 h, char kind, u32 index) {
     stood_of[h & 1023].index = (u8)index;
 }
 
+#define SFCI 0x49434653u
+#define SFCO 0x4F434653u
 static u8* tls(void) { return (u8*)armGetTls(); }
 
 /// The data of a message: after "SFCI" (a request) or "SFCO" (an answer).
@@ -270,6 +276,106 @@ static u32 standinAnswer(u8* m, u32 h) {
 
 static void aocNoteService(const char* name, const u8* m);  // (below, "the game's add-on content on the SD card")
 
+// ---- the console's startup logo ---------------------------------------------
+// A title's control data says who takes the startup logo off the screen: the
+// console by itself, or the title (nn::oe::FinishStartupLogo, the applet
+// manager's IApplicationFunctions 40). In place of a title that does it, a
+// game that leaves it to the console keeps the logo over its picture as long
+// as it runs. So it is asked for here, a second after the game's first frame
+// (or ten seconds after its applet session, when no frame is seen), and a
+// game that asks by itself later is answered "done" here: its SDK ends the
+// program on any other answer.
+// A Switch game's applet session is kept by the console's compatibility
+// modules, whose calls aren't this module's to see: there the SDK's own
+// function is called, some seconds after the start.
+static u32 logo_session;               // the SDK's session of appletOE
+static u32 logo_proxy, logo_functions; // its objects in it: the application's proxy, and its IApplicationFunctions
+static u64 logo_since, logo_frame;     // when that object was given, when the first frame was queued (0: not yet)
+static u8 logo_done;   // asked for, by the game or here
+static u8 logo_mine;   // asked for here
+static u64 logo_start; // when the module started; with no session seen, when the SDK's function is tried next
+extern void nnOeFinishStartupLogo(void) __asm__("_ZN2nn2oe17FinishStartupLogoEv") __attribute__((weak));
+extern void** nnAmGetApplicationFunctions(void) __asm__("_ZN2nn2am23GetApplicationFunctionsEv") __attribute__((weak));
+#define LOGO_SECONDS 6
+static void saveAnswerDomain(u8* m, u32 result, const u8* raw, u32 raw_size, u32 object);  // (below, "the game's saves")
+
+/// What a request is to the above: 1 makes the proxy, 2 asks it for the
+/// functions, 3 is the game's own end of the logo, 0 none.
+static int logoAsked(const u8* m, u32 h) {
+    const u32 type = rd32(m) & 0xFFFF;
+    if (type != 4 && type != 6) return 0;
+    const u8* q = payload(m, "SFCI");
+    if (!q || q + 12 > m + 0x100) return 0;
+    const u32 cmd = rd32(q + 8);
+    if (h == logo_session && q - m >= 16 && (q - m) % 16 == 0 && q[-16] == 1) {
+        const u32 object = rd32(q - 12);
+        if (logo_functions) return object == logo_functions && cmd == 40 ? 3 : 0;
+        return !logo_proxy ? (cmd == 0 ? 1 : 0) : object == logo_proxy && cmd == 20 ? 2 : 0;
+    }
+    // (a frame queued: the display's binder, TransactParcelAuto with QUEUE_BUFFER)
+    if (!logo_frame && cmd == 3 && q + 28 <= m + 0x100 && rd32(q + 20) == 7 && (rd32(m) >> 16)) logo_frame = armGetSystemTick();
+    return 0;
+}
+/// The answer to one of those, with the object it gives.
+static void logoAnswered(const u8* m, int asked) {
+    const u8* a = payload(m, "SFCO");
+    if (!a || a - m < 24 || a + 20 > m + 0x100 || rd32(a + 8) || rd32(a - 16) != 1) return;
+    if (asked == 1) logo_proxy = rd32(a + 16);
+    if (asked == 2) logo_since = armGetSystemTick(), __atomic_store_n(&logo_functions, rd32(a + 16), __ATOMIC_RELEASE);
+}
+/// Called after each of the SDK's requests: when it is time, the logo's end is
+/// asked for. The thread's message buffer is the answer the SDK is about to
+/// read, so it is put back.
+__attribute__((noinline)) static void logoEnd(void) {
+    const u64 now = armGetSystemTick();
+    const s64 second = (s64)armGetSystemTickFreq();  // (signed: another thread may have noted its frame after `now` was read)
+    if (logo_frame ? (s64)(now - logo_frame) < second : (s64)(now - logo_since) < 10 * second) return;
+    if (__atomic_exchange_n(&logo_done, 1, __ATOMIC_ACQ_REL)) return;
+    __atomic_store_n(&logo_mine, 1, __ATOMIC_RELEASE);
+    u8* m = tls();
+    u32 kept[64];
+    for (u32 k = 0; k < 64; k++) kept[k] = rd32(m + 4 * k);
+    zero(m, 0x100);
+    put32(m, 4), put32(m + 4, 12);
+    put32(m + 16, 1 | 16u << 16), put32(m + 20, logo_functions);
+    put32(m + 32, SFCI), put32(m + 40, 40);
+    svcSendSyncRequest(logo_session);
+    for (u32 k = 0; k < 64; k++) put32(m + 4 * k, kept[k]);
+}
+/// The same through the SDK, in a program whose applet session isn't seen:
+/// once the applet manager's object is there, on a thread with room for it.
+__attribute__((noinline)) static void logoEndBySdk(void) {
+    const u64 now = armGetSystemTick();
+    const s64 second = (s64)armGetSystemTickFreq();
+    const u64 since = __atomic_load_n(&logo_start, __ATOMIC_RELAXED);
+    if ((s64)(now - since) < LOGO_SECONDS * second) return;
+    MemoryInfo info = {0};
+    u32 page = 0;
+    const u64 here = (u64)(uintptr_t)&info;
+    if (R_FAILED(svcQueryMemory(&info, &page, here)) || here - info.addr < 0x3000) return;
+    u32 one = 0;  // (one thread tries it; another, a second later, if it wasn't to be)
+    static u32 trying;
+    if (!__atomic_compare_exchange_n(&trying, &one, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    u8* m = tls();
+    u32 kept[64];
+    for (u32 k = 0; k < 64; k++) kept[k] = rd32(m + 4 * k);
+    void** functions = logo_done ? 0 : nnAmGetApplicationFunctions();
+    if (functions && *functions) {
+        logo_done = 1;
+        nnOeFinishStartupLogo();
+    } else {
+        __atomic_store_n(&logo_start, now - (LOGO_SECONDS - 1) * (u64)second, __ATOMIC_RELAXED);
+    }
+    for (u32 k = 0; k < 64; k++) put32(m + 4 * k, kept[k]);
+    __atomic_store_n(&trying, 0, __ATOMIC_RELEASE);
+}
+/// SM's answer giving the SDK its applet session.
+static void logoNoteService(const char* name, const u8* m) {
+    if (logo_session || !same8(name, "appletOE") || !(rd32(m + 4) >> 31)) return;
+    const u32 special = rd32(m + 8);
+    if (special >> 5 & 15) logo_session = rd32(m + 12 + ((special & 1) ? 8 : 0) + 4 * (special >> 1 & 15));
+}
+
 /// A request sent to the kernel. When it asked SM for a service (in either
 /// form) and SM refused it, the answer is made over into a session of the
 /// module's, if the service is one to stand in for.
@@ -285,12 +391,22 @@ static u32 sendReal(u8* m, u64 size, u32 h, int user_buffer) {
         asks = 1;
         for (u32 k = 0; k < 8; k++) name[k] = (char)q[16 + k];
     }
+    const int logo = logo_session && (!logo_done || logo_mine) ? logoAsked(m, h) : 0;
+    if (logo == 3 && __atomic_exchange_n(&logo_done, 1, __ATOMIC_ACQ_REL) && logo_mine) {
+        static const u8 nothing[4];
+        saveAnswerDomain(m, 0, nothing, 4, 0);
+        return 0;
+    }
     const u32 rc = user_buffer ? svcSendSyncRequestWithUserBuffer(m, size, h) : svcSendSyncRequest(h);
+    if (!rc && logo) logoAnswered(m, logo);
+    if (!logo_done && logo_functions) logoEnd();
+    else if (!logo_done && !logo_session && logo_start && nnOeFinishStartupLogo && nnAmGetApplicationFunctions) logoEndBySdk();
     if (rc || !asks) return rc;
     const u8* answer = payload(m, "SFCO");
     const u32 said = q ? (answer ? rd32(answer + 8) : 0) : shortResult(m);
+    if (!said) logoNoteService(name, m);
     if (!said) aocNoteService(name, m);  // (the add-on content service's session, given: its requests are the module's to see)
-    if (said != 0x1015) return rc;
+    if (RESULT_VALUE(said) != 0x1015) return rc;
     for (u32 k = 0; k < 8; k++)
         if (name[k] && (name[k] < 0x20 || name[k] >= 0x7F)) return rc;
     if (!name[0] || neverStood(name) || otherFormLikely(name)) return rc;
@@ -326,15 +442,16 @@ static u32 sendReal(u8* m, u64 size, u32 h, int user_buffer) {
 // The SD card is opened at start through HEN (a game's description has no SD
 // permission; RO gives an attached module a HEN session, and HEN a clone of
 // its file system root). Then a request to open the account save of a user
-// (fsp-srv OpenSaveDataFileSystem, 51, or its read-only form, 53) is answered
-// here with a file system of the module's own. What the game asks of it is
+// (fsp-srv OpenSaveDataFileSystem, 51, or its read-only form, 53), or the
+// game's save for the console ("device": in "<dir>/device"), is answered here
+// with a file system of the module's own. What the game asks of it is
 // sent on to the SD card's file system with "<dir>/<user id>" put before each
 // path; the files and directories the card hands back are the card's own, so
 // reads and writes go straight to it. Whether the SDK speaks to fsp-srv as a
 // domain (objects are numbers in one session) or not (objects are sessions) is
 // told from each request, and both are served.
 //
-// Other save data (device, cache, BCAT, temporary, another program's) and
+// Other save data (cache, BCAT, temporary, another program's) and
 // everything else go to fsp-srv as before. The tool no longer swaps the
 // saves when it sets a folder, so the module must not let the game reach the
 // title's own: when a folder is set and the SDK's calls couldn't be patched,
@@ -351,8 +468,6 @@ __attribute__((used, visibility("hidden"))) volatile struct {
 #define SAVE_SLOTS 192
 #define SAVE_USERS 8
 #define SAVE_NONE 0x7D402u  // 2002-1002, the file system's "not there"
-#define SFCI 0x49434653u
-#define SFCO 0x4F434653u
 enum { SaveFree, SaveFs, SaveObject };
 static struct {
     u8 kind;
@@ -402,8 +517,12 @@ static int saveUser(u64 lo, u64 hi) {
         u32 n = 0;
         for (; standinSaves.dir[n] && n < sizeof standinSaves.dir - 1; n++) p[n] = standinSaves.dir[n];
         p[n++] = '/';
-        for (int half = 0; half < 2; half++)
-            for (int shift = 60; shift >= 0; shift -= 4) p[n++] = "0123456789abcdef"[((half ? lo : hi) >> shift) & 15];
+        if (lo | hi) {
+            for (int half = 0; half < 2; half++)
+                for (int shift = 60; shift >= 0; shift -= 4) p[n++] = "0123456789abcdef"[((half ? lo : hi) >> shift) & 15];
+        } else {  // (the game's save for the console, no user's)
+            for (const char* name = "device"; *name; name++) p[n++] = *name;
+        }
         p[n] = 0;
         save_users[at].lo = lo, save_users[at].hi = hi, save_users[at].ready = 0;
     }
@@ -412,7 +531,7 @@ static int saveUser(u64 lo, u64 hi) {
     if (at < 0) return -1;
     if (!ready) {
         const Result rc = saveMkdir(save_users[at].prefix);
-        if (R_FAILED(rc) && rc != 0x402) return -1;
+        if (R_FAILED(rc) && RESULT_VALUE(rc) != 0x402) return -1;
         save_users[at].ready = 1;
     }
     return at;
@@ -489,7 +608,8 @@ static int saveAsked(const u8* raw, u64* lo, u64* hi) {
     const u8* attr = raw + 8;
     const u64 program = rd64(attr);
     *lo = rd64(attr + 8), *hi = rd64(attr + 16);
-    return raw[0] == 1 && attr[0x20] == 1 && !attr[0x21] && !attr[0x22] && !attr[0x23] && (*lo | *hi) &&
+    // (kind 1, a user's; kind 3, the console's, which names no user)
+    return raw[0] == 1 && (attr[0x20] == 1 ? (*lo | *hi) != 0 : attr[0x20] == 3 && !(*lo | *hi)) && !attr[0x21] && !attr[0x22] && !attr[0x23] &&
            (!program || !standinSaves.title || program == standinSaves.title);
 }
 
@@ -1032,7 +1152,8 @@ __attribute__((noinline)) static u32 aocStorageSession(u8* m, u64 size, int user
 // doesn't have the file system's DeviceSaveData permission is told "permission
 // denied" (2002-6400) instead, and such a game aborts as it starts. That answer
 // is made the console's "not there" here: the request is sent as it is, so a
-// title that may open it gets its own answer.
+// title that may open it gets its own answer. Only with the saves not served
+// from the card: there the game has a device save of its own (savesTry).
 #define FS_DENIED 0x320002u  // 2002-6400, the file system's "permission denied"
 
 /// Whether the 0x48 bytes of an open-save request ask for the game's device save.
@@ -1046,6 +1167,7 @@ static int deviceAsked(const u8* raw) {
 /// A request that opens the device save, sent; a refusal for the permission
 /// made "not there". 1: done here (*out is what the system call returns).
 __attribute__((noinline)) static int deviceTry(u8* m, u64 size, u32 h, int user_buffer, u32* out) {
+    if (save_state) return 0;  // (the saves are on the card: savesTry answers it, with the game's own)
     const u32 type = rd32(m) & 0xFFFF;
     if (type != 4 && type != 6) return 0;
     HipcParsedRequest req = hipcParseRequest(m);
@@ -1070,7 +1192,7 @@ __attribute__((noinline)) static int deviceTry(u8* m, u64 size, u32 h, int user_
     // the answer's result: right after its "SFCO" (in a domain, after the domain's 16 bytes)
     for (u32 at = 8; at + 12 <= 0x40; at += 4) {
         if (rd32(m + at) != SFCO) continue;
-        if (rd32(m + at + 8) == FS_DENIED) {
+        if (RESULT_VALUE(rd32(m + at + 8)) == FS_DENIED) {
             if (domain) saveAnswerDomain(m, SAVE_NONE, 0, 0, 0);
             else saveAnswerPlain(m, SAVE_NONE, 0);
         }
@@ -1680,6 +1802,7 @@ __attribute__((visibility("hidden"))) void standinInit(void) {
     if (standinSaves.dir[0] && !patched) svcExitProcess();
     savesOpen();
     if (patched) aocOpen();
+    logo_start = armGetSystemTick();
 #ifdef STANDIN_SDPROBE
     sdProbe();
 #endif

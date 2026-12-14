@@ -12,6 +12,7 @@
 #undef standinInit
 
 static int failures;
+u64 test_tick = 5000;
 #define CHECK(c)                                                                     \
     do {                                                                             \
         if (!(c)) printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c), failures++;    \
@@ -28,7 +29,7 @@ u32 standinTrampolines[64 * 4];
 
 enum {
     H_SM_GAME = 0x1001, H_AOC = 0x1002, H_FSP = 0x1003, H_RO = 0x1004, H_HEN = 0x1005, H_ROOT = 0x1006, H_SD = 0x1007,
-    H_FILE = 0x1008, H_AOC_COPY = 0x1009,
+    H_FILE = 0x1008, H_AOC_COPY = 0x1009, H_OE = 0x100A,
 };
 Result nnSmInitialize(void) __asm__("_ZN2nn2sm10InitializeEv");
 void nnSmFinalize(void) __asm__("_ZN2nn2sm8FinalizeEv");
@@ -40,6 +41,12 @@ Result nnSmGetServiceHandle(Handle* out, const char* name, size_t length) {
     return *out ? 0 : 0x1015;
 }
 
+// (the SDK's own end of the startup logo, for a program whose applet session isn't seen)
+static u32 sdk_ends;
+static void* am_functions;  // (0: the applet manager isn't there yet)
+void nnOeFinishStartupLogo(void) { sdk_ends++, memset(armGetTls(), 0xEE, 0x100); }
+void** nnAmGetApplicationFunctions(void) { return &am_functions; }
+
 static u8 tls_image[0x200] __attribute__((aligned(16)));
 void* armGetTls(void) { return tls_image; }
 
@@ -49,6 +56,7 @@ static u8 dlc[DLC_SIZE];
 static char opened_path[0x301];
 static u32 closed_handles[16], closed_count;
 static u32 aoc_requests, fsp_requests;  // (what reached the real services)
+static u32 oe_ends;                     // (times appletOE was asked for the logo's end)
 static int fsp_denies_device;           // (the title lacks DeviceSaveData: a device save's open is refused for it)
 static int aoc_domain;                  // (the real aoc:u made a domain: its manager is object 7)
 
@@ -105,7 +113,7 @@ static Result server(u8* m, u32 h) {
     case H_SM_GAME: {  // GetServiceHandle(name): aoc:u, fsp-srv
         char name[9] = {0};
         memcpy(name, raw, 8);
-        serve(m, 0, 0, NULL, 0, 0, !strcmp(name, "aoc:u") ? H_AOC : H_FSP, 0);
+        serve(m, 0, 0, NULL, 0, 0, !strcmp(name, "aoc:u") ? H_AOC : !strcmp(name, "appletOE") ? H_OE : H_FSP, 0);
         return 0;
     }
     case H_RO:
@@ -162,10 +170,16 @@ static Result server(u8* m, u32 h) {
         }
         serve(m, aoc_domain && type != 5, 0x7777, NULL, 0, 0, 0, 0);
         return 0;
+    case H_OE:  // (a domain: 3 its own object, 4 the application's proxy, 5 its IApplicationFunctions)
+        CHECK(domain);
+        if (object == 5 && cmd == 40) oe_ends++;
+        if (object == 5 && cmd == 40) serve(m, 1, oe_ends > 1 ? 0x9999 : 0, "\1\0\0\0", 4, 0, 0, 0);
+        else serve(m, 1, 0, NULL, 0, 0, 0, object == 3 && cmd == 0 ? 4 : object == 4 && cmd == 20 ? 5 : object == 4 ? 6 : 0);
+        return 0;
     case H_FSP:
         fsp_requests++;
         if (cmd == 51 && raw[8 + 0x20] == 3 && fsp_denies_device) {
-            serve(m, domain, 0x320002, NULL, 0, 0, 0, 0);
+            serve(m, domain, 0x87B20002, NULL, 0, 0, 0, 0);  // (2002-6400, as 23.0.1 gives it)
             return 0;
         }
         serve(m, domain, 0x8888, NULL, 0, 0, 0, 0);
@@ -193,7 +207,11 @@ Result svcGetInfo(u64* out, u32 id0, Handle handle, u64 id1) {
 }
 void svcSleepThread(s64 ns) { (void)ns; }
 Result svcQueryMemory(MemoryInfo* info, u32* page, u64 addr) {
-    (void)info, (void)page, (void)addr;
+    if (addr == (u64)(uintptr_t)info) {  // (a thread's stack)
+        info->addr = addr - 0x8000, info->size = 0x10000;
+        return 0;
+    }
+    (void)page;
     return 0xE401;
 }
 void NX_NORETURN svcExitProcess(void) { abort(); }
@@ -381,8 +399,8 @@ static void testDevice(void) {
         CHECK(rr[0] == 0 && answered(user_buffer, 0, 0, &res) == 0x7D402);
     }
     // not the game's device save: left as the system answers
-    CHECK(openSave(m, 0, 3, 0x0100999000010000ull, 0) == 0x320002);
-    CHECK(openSave(m, 0, 3, 0, 1) == 0x320002);
+    CHECK(openSave(m, 0, 3, 0x0100999000010000ull, 0) == 0x87B20002);
+    CHECK(openSave(m, 0, 3, 0, 1) == 0x87B20002);
     CHECK(openSave(m, 0, 1, 0, 1) == 0x8888);
     CHECK(fsp_requests == before + 8);
     fsp_denies_device = 0;
@@ -393,6 +411,65 @@ static u32 usedStorages(void) {
     u32 n = 0;
     for (u32 k = 0; k < AOC_STORAGES; k++) n += aoc_storages[k].used;
     return n;
+}
+
+/// The startup logo: its end asked for a second after the first frame, or after ten with none, or by the game alone.
+static void testLogo(int frame, int game_first) {
+    printf("the startup logo: %s, %s\n", frame ? "frames seen" : "no frame seen", game_first ? "the game ends it first" : "the game ends it later");
+    u8* m = tls_image;
+    CmifResponse res;
+    logo_session = logo_proxy = logo_functions = 0, logo_since = logo_frame = 0, logo_done = logo_mine = 0, oe_ends = 0;
+    CHECK(getService(m, "appletOE") == H_OE && logo_session == H_OE);
+    make(m, 3, 0, NULL, 0, NULL, 0, 0);
+    CHECK(send(m, H_OE) == 0 && logo_proxy == 4);
+    make(m, 4, 1, NULL, 0, NULL, 0, 0);  // (another of the proxy's objects)
+    CHECK(send(m, H_OE) == 0 && !logo_functions);
+    make(m, 4, 20, NULL, 0, NULL, 0, 0);
+    CHECK(send(m, H_OE) == 0 && logo_functions == 5);
+    if (game_first) {
+        make(m, 5, 40, NULL, 0, NULL, 0, 0);
+        CHECK(send(m, H_OE) == 0 && answered(m, 1, 4, &res) == 0 && oe_ends == 1);
+    }
+    test_tick += 5000;
+    if (frame) {
+        static u8 parcel[0x40];
+        const s32 queue[3] = {1, 7, 0};
+        make(m, 0, 3, queue, sizeof queue, parcel, sizeof parcel, 0);  // (the display's binder: a frame queued)
+        CHECK(send(m, H_FSP) == 0);
+        test_tick += 900;
+        make(m, 5, 141, NULL, 0, NULL, 0, 0);
+        CHECK(send(m, H_OE) == 0 && oe_ends == (u32)game_first);
+        test_tick += 200;
+    } else {
+        make(m, 5, 141, NULL, 0, NULL, 0, 0);
+        CHECK(send(m, H_OE) == 0 && oe_ends == (u32)game_first);
+        test_tick += 5100;
+    }
+    // (any request of the SDK's: its answer is still what its service said)
+    make(m, 0, 18, NULL, 0, NULL, 0, 0);
+    CHECK(send(m, H_FSP) == 0 && answered(m, 0, 0, &res) == 0x8888 && oe_ends == 1);
+    if (!game_first) {
+        make(m, 5, 40, NULL, 0, NULL, 0, 0);
+        CHECK(send(m, H_OE) == 0 && answered(m, 1, 4, &res) == 0 && oe_ends == 1);
+    }
+}
+
+/// The same with no applet session seen (a Switch game's): the SDK's function, once its applet manager is there.
+static void testLogoBySdk(void) {
+    printf("the startup logo: ended through the SDK\n");
+    u8* m = tls_image;
+    CmifResponse res;
+    logo_session = logo_proxy = logo_functions = 0, logo_since = logo_frame = 0, logo_done = logo_mine = 0;
+    logo_start = test_tick;
+    static const int at[] = {5900, 200, 500, 600, 5000};     // (each step's wait)
+    static const u32 ends[] = {0, 0, 0, 1, 1};               // (the manager comes after the second)
+    for (int k = 0; k < 5; k++) {
+        test_tick += (u64)at[k];
+        if (k == 2) am_functions = &am_functions;
+        make(m, 0, 18, NULL, 0, NULL, 0, 0);
+        CHECK(send(m, H_FSP) == 0 && answered(m, 0, 0, &res) == 0x8888 && sdk_ends == ends[k]);
+    }
+    logo_start = 0;
 }
 
 int main(void) {
@@ -491,6 +568,9 @@ int main(void) {
     CHECK(aocSessionFind(H_AOC, &r) >= 0 && r == 0);
 
     testDevice();
+
+    testLogo(1, 0), testLogo(0, 0), testLogo(1, 1), testLogo(0, 1);
+    testLogoBySdk();
 
     printf(failures ? "aoc test: %d FAILED\n" : "aoc test: PASS\n", failures);
     return failures != 0;

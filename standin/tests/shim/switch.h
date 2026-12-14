@@ -10,3 +10,8 @@
 #include <switch/sf/service.h>
 #include <switch/services/sm.h>
 #include <switch/services/fs.h>
+
+// (the counter: the test moves it)
+extern u64 test_tick;
+#define armGetSystemTick() (test_tick)
+#define armGetSystemTickFreq() ((u64)1000)

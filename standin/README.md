@@ -32,6 +32,14 @@ SM client, RO can't be reached, or the SDK has more than 64 such calls.
 Not stood in for: services without which nothing works (graphics, input,
 files, applets, audio, settings, time and the like). Their refusal stays.
 
+## The startup logo
+
+A title's control data says who takes the console's startup logo off the screen: the console, or the title. In place of a title
+that does it, a game that leaves it to the console kept the logo over its picture as long as it ran. The module asks for the
+logo's end: in a Switch 2 game through its own applet session, a second after its first frame; in a Switch game, whose session
+the console's compatibility modules keep, through the SDK's `nn::oe::FinishStartupLogo`, six seconds after the start. A game that
+does it by itself is not disturbed.
+
 ## The game's service list
 
 An SDK often asks for the fuller form of a service first (`nifm:a`) and

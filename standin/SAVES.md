@@ -39,7 +39,10 @@ The stand-in module already sees every request the game's SDK sends (`standinSvc
    to the game as they are: reads and writes then go straight to the card.
 4. `Commit` succeeds (the SD card has no journal); free space is the card's.
 
-Other save kinds (device save, cache, BCAT) and anything else go to `fsp-srv` as before.
+The game's save for the console (device save, kind 3, no user) is served the same way, in `<dir>/device`: a game that has one
+ends its program when it can't be opened, and the title usually lacks the permission for it.
+
+Other save kinds (cache, BCAT) and anything else go to `fsp-srv` as before.
 
 ## What has to be checked on a console first
 
