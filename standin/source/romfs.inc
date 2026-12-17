@@ -13,8 +13,12 @@
 // own buffers. The title's RomFS, and kaiHEN's LayeredFS view of it, is never opened by the game, and nothing of the game's
 // RomFS needs to be on the card but its NSP.
 //
+// A game prepared from a NUP container is mapped the same way, unencrypted (crypto 1): the stream is the NUP's parts one after the
+// other, then the tool's romfs.extra (the image's header and tables, and the files the NUP keeps in Zstandard, written again in
+// LZ4 blocks); the files it keeps whole, or in LZ4B blocks, are read from the NUP where they are.
+//
 // The map, little endian:
-//   "NXR32MAP", u32 version (3), u32 stretches, u64 the image's size, u32 files (1 or 2), u32 blocks,
+//   "NXR32MAP", u32 version (3), u32 stretches, u64 the image's size, u32 files (1 to ROM_FILES_MOST: an NSP and its update, or a NUP's parts and romfs.extra's), u32 blocks,
 //   files x char[0x300] (paths on the card, as fsp-srv takes them), 4 x 16 bytes of keys,
 //   stretches x 48 bytes {u64 its place in the stream, its size, its place in its file, its place in its NCA; u8 the counter's
 //                         upper half [8]; u8 file, key, crypto (1 none, 3 AES-CTR); u8 [5]},
@@ -57,7 +61,9 @@ _Static_assert(sizeof(RomExtent) == 48, "the map's stretch");
 _Static_assert(sizeof(RomBlock) == 24, "the map's block");
 
 static int rom_state;  // 0: not served (no map); 1: served
-static Handle rom_map_file, rom_files[2], rom_log_file;
+#define ROM_FILES_MOST 8
+static Handle rom_map_file, rom_files[ROM_FILES_MOST], rom_log_file;
+static u32 rom_file_count;
 static u64 rom_log_at;
 static u64 rom_image;
 static u32 rom_ext_count, rom_blk_count, rom_ext_pages, rom_blk_pages;
@@ -390,7 +396,8 @@ static Result romStream(u64 at, u8* to, u64 n, u32 mode) {
         const u64 in = at - e.at, piece = n < e.size - in ? n : e.size - in;
         const u64 t0 = armGetSystemTick();
         u64 got = 0;
-        const Result rc = romFileRead(rom_files[e.file & 1], e.file_at + in, to, piece, mode, &got);
+        if (e.file >= rom_file_count) return ROM_RANGE;
+        const Result rc = romFileRead(rom_files[e.file], e.file_at + in, to, piece, mode, &got);
         const u64 t1 = armGetSystemTick();
         if (R_FAILED(rc) || got != piece) {
             romSay("[romfs] the NSP's read at %x failed: %x (%u read)\n", e.file_at + in, rc, got);
@@ -503,7 +510,7 @@ static int romOpen(void) {
         romLog(path), romLog("\n");
         return 0;
     }
-    static u8 head[ROM_MAP_HEAD + 2 * 0x300 + 64];
+    static u8 head[ROM_MAP_HEAD + ROM_FILES_MOST * 0x300 + 64];
     u64 got = 0;
     if (R_FAILED(romFileRead(rom_map_file, 0, head, sizeof head, 1, &got)) || got < ROM_MAP_HEAD || rd32(head) != 0x3352584Eu ||
         rd32(head + 8) != 3) {
@@ -515,7 +522,7 @@ static int romOpen(void) {
     const u32 files = rd32(head + 24);
     rom_blk_count = rd32(head + 28);
     rom_ext_pages = (rom_ext_count + ROM_PAGE - 1) / ROM_PAGE, rom_blk_pages = (rom_blk_count + ROM_PAGE - 1) / ROM_PAGE;
-    if (!rom_ext_count || files < 1 || files > 2 || rom_ext_pages > ROM_PAGES_MOST || rom_blk_pages > ROM_PAGES_MOST ||
+    if (!rom_ext_count || files < 1 || files > ROM_FILES_MOST || rom_ext_pages > ROM_PAGES_MOST || rom_blk_pages > ROM_PAGES_MOST ||
         got < ROM_MAP_HEAD + files * 0x300 + 64) {
         romSay("[romfs] the map has %u stretches, %u blocks and %u files: not taken\n", rom_ext_count, rom_blk_count, files);
         return 0;
@@ -532,6 +539,7 @@ static int romOpen(void) {
         romSay("[romfs] the map's index of its pages can't be read\n", 0, 0, 0);
         return 0;
     }
+    rom_file_count = files;
     for (u32 f = 0; f < files; f++) {
         char name[0x301];
         for (u32 k = 0; k < 0x300; k++) name[k] = (char)head[ROM_MAP_HEAD + f * 0x300 + k];
@@ -542,7 +550,7 @@ static int romOpen(void) {
             return 0;
         }
     }
-    romSay("[romfs] the game's RomFS: %u MB in %u stretches of its NSP", rom_image >> 20, rom_ext_count, 0);
+    romSay("[romfs] the game's RomFS: %u MB in %u stretches of its files", rom_image >> 20, rom_ext_count, 0);
     romSay(" (%u files), %u blocks\n", files, rom_blk_count, 0);
     // (the image's first bytes read as the game would: a RomFS starts with its header's size, 0x50. The keys and the map checked)
     u64 first = 0;
@@ -551,7 +559,7 @@ static int romOpen(void) {
         romSay("[romfs] the image's first word reads %x (%x): the keys or the map are wrong; not served\n", first, rc, 0);
         return 0;
     }
-    romSay("[romfs] the image's header reads right: the game's data storage will be given from the NSP\n", 0, 0, 0);
+    romSay("[romfs] the image's header reads right: the game's data storage will be given from its files\n", 0, 0, 0);
     rom_ticks_card = rom_ticks_aes = rom_ticks_lz = 0;
     rom_state = 1;
     return 1;
@@ -565,7 +573,7 @@ static void romCost(void) {
     if (said && bytes - said < (bytes < (512ull << 20) ? 32ull << 20 : 256ull << 20)) return;
     if (!__atomic_compare_exchange_n(&rom_said_at, &said, bytes ? bytes : 1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
     const u64 khz = armGetSystemTickFreq() / 1000;
-    romSay("[romfs] %u MB read from the NSP in %u reads", bytes >> 20, __atomic_load_n(&rom_reads, __ATOMIC_RELAXED), 0);
+    romSay("[romfs] %u MB read from the game's files in %u reads", bytes >> 20, __atomic_load_n(&rom_reads, __ATOMIC_RELAXED), 0);
     romSay(": %u ms in the card's reads, %u ms decrypting, %u ms unpacking\n", rom_ticks_card / khz, rom_ticks_aes / khz,
            rom_ticks_lz / khz);
 }
@@ -655,7 +663,7 @@ __attribute__((noinline)) static u32 romStorage(u8* m, u32 slot, const u8* q, in
         else if (want) rc = romImage(offset, (u8*)(uintptr_t)addr, want, mode);
         const u64 reads = __atomic_add_fetch(&rom_reads, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&rom_bytes, want, __ATOMIC_RELAXED);
-        if (reads <= 6 || R_FAILED(rc)) romSay("[romfs] the game read %u bytes at %x from the NSP: %x\n", want, offset, rc);
+        if (reads <= 6 || R_FAILED(rc)) romSay("[romfs] the game read %u bytes at %x from its files: %x\n", want, offset, rc);
         romCost();
         aocAnswer(m, domain, rc, 0, 0, 0, 0);
         return 0;
