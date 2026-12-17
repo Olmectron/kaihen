@@ -44,7 +44,7 @@ __attribute__((used, visibility("hidden"))) volatile struct {
 #define ROM_PAGES_MOST 16384  // (pages of each table: 4 million stretches or blocks)
 #define ROM_CACHED 16
 #define ROM_BLOCK_MOST 0x40000u
-#define ROM_RANGE 0x2EE202u  // fs: out of range
+#define ROM_RANGE 0x177A02u  // fs: out of range (2002-3005)
 #define ROM_MAP_HEAD (8 + 4 + 4 + 8 + 4 + 4)
 
 typedef struct {
@@ -546,7 +546,10 @@ static int romOpen(void) {
     rom_image = rd64(head + 16);
     const u32 files = rd32(head + 24);
     rom_blk_count = rd32(head + 28);
-    rom_ext_pages = (rom_ext_count + ROM_PAGE - 1) / ROM_PAGE, rom_blk_pages = (rom_blk_count + ROM_PAGE - 1) / ROM_PAGE;
+    // (in 64 bits: a count near 2^32 would wrap to no pages at all, and pass)
+    const u64 ext_pages = ((u64)rom_ext_count + ROM_PAGE - 1) / ROM_PAGE, blk_pages = ((u64)rom_blk_count + ROM_PAGE - 1) / ROM_PAGE;
+    rom_ext_pages = ext_pages > ROM_PAGES_MOST ? ROM_PAGES_MOST + 1 : (u32)ext_pages;
+    rom_blk_pages = blk_pages > ROM_PAGES_MOST ? ROM_PAGES_MOST + 1 : (u32)blk_pages;
     if (!rom_ext_count || files < 1 || files > ROM_FILES_MOST || rom_ext_pages > ROM_PAGES_MOST || rom_blk_pages > ROM_PAGES_MOST ||
         got < ROM_MAP_HEAD + files * 0x300 + 64) {
         romSay("[romfs] the map has %u stretches, %u blocks and %u files: not taken\n", rom_ext_count, rom_blk_count, files);
@@ -713,7 +716,7 @@ __attribute__((noinline)) static u32 romStorageSession(u8* m, u64 size, int user
     u32 end;
     const u32 at = aocData(m, &end);
     const u8* d = m + at;
-    const int read = at + 16 <= 0x100 && rd32(d) == SFCI;
+    const int read = at + 32 <= 0x100 && rd32(d) == SFCI;  // (its header, and a Read's offset and size after it)
     if (type == 5 || type == 7) {
         const u32 cmd = read ? rd32(d + 8) : ~0u;
         if (cmd == 3) return saveSend(m, size, save_sd, user_buffer);  // (how large a buffer: the card's to say)
@@ -786,7 +789,14 @@ __attribute__((noinline)) static int romTry(u8* m, u64 size, u32 h, int user_buf
         return 1;
     }
     if (kind != 1 || at + 32 > end || rd32(d + 16) != SFCI || !romAsked(d + 16, m + end)) return 0;
-    if (fs ? root && object != root : rom_session_count || !bare || d[1]) return 0;
+    // (on a session not seen given: the object first asked, the proxy, as the SDK mounts the game's files before it runs; then
+    // that one only, while the session lasts. Command 200 of another object of it, as IDeviceOperator's IsGameCardInserted,
+    // isn't one)
+    static u32 bare_handle, bare_object;
+    if (fs ? root && object != root : rom_session_count || !bare || d[1] || (bare_object && h == bare_handle && object != bare_object)) {
+        return 0;
+    }
+    if (!fs) bare_handle = h, bare_object = object;
     const int slot = romStorageNew();
     romSay(fs ? "[romfs] the SDK asks for the game's data storage (command %u): given the NSP's\n"
               : "[romfs] the SDK asks for the game's data storage (command %u, on a session not seen given): given the NSP's\n",
