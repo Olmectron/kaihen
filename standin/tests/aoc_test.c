@@ -503,6 +503,23 @@ static void rom_test(void) {
     u8 out[32];
     CHECK(romLz4(block, sizeof block, out, 16) == 16 && !memcmp(out, "abcabcabcabxyzw!", 16));
     CHECK(romLz4(block, sizeof block, out, 10) == -1);  // (more than the room it's given)
+    // the storages of a domain go with its session; a storage given as a session of its own stays; another handle closed
+    // changes nothing
+    rom_state = 1;
+    const int a = romStorageNew(0x1234), b = romStorageNew(0x1234), c = romStorageNew(0);
+    CHECK(a >= 0 && b >= 0 && c >= 0 && a != b && b != c);
+    romSessionDrop(0x9999);
+    CHECK(rom_storage_used[a] && rom_storage_used[b] && rom_storage_used[c]);
+    romSessionDrop(0x1234);
+    CHECK(!rom_storage_used[a] && !rom_storage_used[b] && rom_storage_used[c]);
+    romStorageFree((u32)c);
+    int all = 0;  // (and every place can be taken again)
+    while (romStorageNew(0x77) >= 0) all++;
+    CHECK(all == ROM_STORAGES);
+    romSessionDrop(0x77);
+    CHECK(romStorageNew(0) == 0);
+    romStorageFree(0);
+    rom_state = 0;
 }
 
 int main(void) {

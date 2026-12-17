@@ -45,6 +45,7 @@ __attribute__((used, visibility("hidden"))) volatile struct {
 #define ROM_CACHED 16
 #define ROM_BLOCK_MOST 0x40000u
 #define ROM_RANGE 0x177A02u  // fs: out of range (2002-3005)
+#define ROM_READ_ONLY 0x313802u  // fs: unsupported operation (2002-6300): the game's files are read only
 #define ROM_MAP_HEAD (8 + 4 + 4 + 8 + 4 + 4)
 
 typedef struct {
@@ -77,11 +78,15 @@ static struct {
 static RomExtent rom_ext_cache[ROM_CACHED][ROM_PAGE];
 static RomBlock rom_blk_cache[ROM_CACHED][ROM_PAGE];
 static u32 rom_clock;
-static u8 rom_lock, rom_lz_lock, rom_log_lock;
+// (rom_lock: the map's pages, held over the card's reads; rom_sess_lock: the sessions and the storages' places, which every
+// handle the game closes looks at, so not to wait on those reads)
+static u8 rom_lock, rom_lz_lock, rom_log_lock, rom_sess_lock;
 static u8 rom_packed[ROM_BLOCK_MOST] __attribute__((aligned(16)));
 static u8 rom_unpacked[ROM_BLOCK_MOST] __attribute__((aligned(16)));
 static u64 rom_unpacked_at = ~0ull;
 static u8 rom_storage_used[ROM_STORAGES];
+static u32 rom_storage_owner[ROM_STORAGES];  // (an object of a domain: that domain's session, freed with it; 0: a session of its own)
+static u32 rom_bare_handle, rom_bare_object;  // (the fsp-srv session the module didn't see given, and its object that asked)
 static struct {
     u32 handle;  // a session of fsp-srv's (0: a free place)
     u32 root;    // its file system proxy's object, once a domain (0: not one)
@@ -610,14 +615,14 @@ static void romCost(void) {
 
 static void romSessionAdd(u32 h, u32 root) {
     if (!h) return;
-    romTake(&rom_lock);
+    romTake(&rom_sess_lock);
     int at = -1;
     for (int k = 0; k < ROM_SESSIONS && at < 0; k++)
         if (rom_sessions[k].handle == h) at = k;
     for (int k = 0; k < ROM_SESSIONS && at < 0; k++)
         if (!rom_sessions[k].handle) at = k;
     if (at >= 0) rom_sessions[at].handle = h, rom_sessions[at].root = root, rom_session_count++;
-    romGive(&rom_lock);
+    romGive(&rom_sess_lock);
 }
 static int romSessionFind(u32 h, u32* root) {
     for (int k = 0; k < ROM_SESSIONS; k++)
@@ -627,12 +632,21 @@ static int romSessionFind(u32 h, u32* root) {
         }
     return -1;
 }
+/// A handle the game closed: when it was a session of fsp-srv's, it and the storages of its domain go (their places free again).
 static void romSessionDrop(u32 h) {
-    if (rom_state != 1) return;
-    romTake(&rom_lock);
+    if (rom_state != 1 || !h) return;
+    // (first without the lock: almost every handle closed is none of these)
+    int ours = h == __atomic_load_n(&rom_bare_handle, __ATOMIC_RELAXED);
+    for (int k = 0; k < ROM_SESSIONS && !ours; k++) ours = __atomic_load_n(&rom_sessions[k].handle, __ATOMIC_RELAXED) == h;
+    for (int k = 0; k < ROM_STORAGES && !ours; k++) ours = __atomic_load_n(&rom_storage_owner[k], __ATOMIC_RELAXED) == h;
+    if (!ours) return;
+    romTake(&rom_sess_lock);
     for (int k = 0; k < ROM_SESSIONS; k++)
-        if (h && rom_sessions[k].handle == h) rom_sessions[k].handle = 0, rom_sessions[k].root = 0;
-    romGive(&rom_lock);
+        if (rom_sessions[k].handle == h) rom_sessions[k].handle = 0, rom_sessions[k].root = 0;
+    for (int k = 0; k < ROM_STORAGES; k++)
+        if (rom_storage_owner[k] == h) rom_storage_owner[k] = 0, rom_storage_used[k] = 0;
+    if (rom_bare_handle == h) rom_bare_handle = 0, rom_bare_object = 0;
+    romGive(&rom_sess_lock);
 }
 
 /// SM's answer giving the SDK a session: kept when the service is fsp-srv.
@@ -661,17 +675,21 @@ static u32 romControl(u8* m, u64 size, u32 h, int user_buffer, u32 root) {
     return 0;
 }
 
-static int romStorageNew(void) {
-    romTake(&rom_lock);
+/// A place for one more storage: `owner` the domain's session it is an object of (0: given as a session of its own).
+static int romStorageNew(u32 owner) {
+    romTake(&rom_sess_lock);
     int slot = -1;
     for (int k = 0; k < ROM_STORAGES && slot < 0; k++)
         if (!rom_storage_used[k]) slot = k;
-    if (slot >= 0) rom_storage_used[slot] = 1;
-    romGive(&rom_lock);
+    if (slot >= 0) rom_storage_used[slot] = 1, rom_storage_owner[slot] = owner;
+    romGive(&rom_sess_lock);
     return slot;
 }
 static void romStorageFree(u32 slot) {
-    if (slot < ROM_STORAGES) __atomic_store_n(&rom_storage_used[slot], 0, __ATOMIC_RELEASE);
+    if (slot >= ROM_STORAGES) return;
+    romTake(&rom_sess_lock);
+    rom_storage_used[slot] = 0, rom_storage_owner[slot] = 0;
+    romGive(&rom_sess_lock);
 }
 
 /// A request to one of the module's storages (q: its "SFCI"). What the system call returns.
@@ -694,6 +712,10 @@ __attribute__((noinline)) static u32 romStorage(u8* m, u32 slot, const u8* q, in
         if (reads <= 6 || R_FAILED(rc)) romSay("[romfs] the game read %u bytes at %x from its files: %x\n", want, offset, rc);
         romCost();
         aocAnswer(m, domain, rc, 0, 0, 0, 0);
+        return 0;
+    }
+    if (cmd == 1 || cmd == 3) {  // Write, SetSize: the game's files can't be changed
+        aocAnswer(m, domain, ROM_READ_ONLY, 0, 0, 0, 0);
         return 0;
     }
     if (cmd == 4) {  // GetSize
@@ -721,7 +743,7 @@ __attribute__((noinline)) static u32 romStorageSession(u8* m, u64 size, int user
         const u32 cmd = read ? rd32(d + 8) : ~0u;
         if (cmd == 3) return saveSend(m, size, save_sd, user_buffer);  // (how large a buffer: the card's to say)
         if (cmd == 2 || cmd == 4) {  // a copy: another storage of the same
-            const int copy = romStorageNew();
+            const int copy = romStorageNew(0);
             saveAnswerPlain(m, copy < 0 ? SAVE_NONE : 0, copy < 0 ? 0 : 0x52000000u | (u32)copy);
             return 0;
         }
@@ -766,7 +788,7 @@ __attribute__((noinline)) static int romTry(u8* m, u64 size, u32 h, int user_buf
     const int bare = !(rd32(m) >> 16) && !(rd32(m + 4) >> 31);
     if (rd32(d) == SFCI) {  // no domain: the proxy's own session
         if (!fs || !romAsked(d, m + end)) return 0;
-        const int slot = romStorageNew();
+        const int slot = romStorageNew(0);
         romSay("[romfs] the SDK asks for the game's data storage (command %u, no domain): given the NSP's\n", rd32(d + 8), 0, 0);
         saveAnswerPlain(m, slot < 0 ? SAVE_NONE : 0, slot < 0 ? 0 : 0x52000000u | (u32)slot);
         *out = 0;
@@ -792,12 +814,16 @@ __attribute__((noinline)) static int romTry(u8* m, u64 size, u32 h, int user_buf
     // (on a session not seen given: the object first asked, the proxy, as the SDK mounts the game's files before it runs; then
     // that one only, while the session lasts. Command 200 of another object of it, as IDeviceOperator's IsGameCardInserted,
     // isn't one)
-    static u32 bare_handle, bare_object;
-    if (fs ? root && object != root : rom_session_count || !bare || d[1] || (bare_object && h == bare_handle && object != bare_object)) {
+    if (fs ? root && object != root
+           : rom_session_count || !bare || d[1] || (rom_bare_object && h == rom_bare_handle && object != rom_bare_object)) {
         return 0;
     }
-    if (!fs) bare_handle = h, bare_object = object;
-    const int slot = romStorageNew();
+    if (!fs) {
+        romTake(&rom_sess_lock);
+        rom_bare_handle = h, rom_bare_object = object;
+        romGive(&rom_sess_lock);
+    }
+    const int slot = romStorageNew(h);
     romSay(fs ? "[romfs] the SDK asks for the game's data storage (command %u): given the NSP's\n"
               : "[romfs] the SDK asks for the game's data storage (command %u, on a session not seen given): given the NSP's\n",
            rd32(d + 24), 0, 0);
