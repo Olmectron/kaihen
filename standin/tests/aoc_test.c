@@ -472,8 +472,42 @@ static void testLogoBySdk(void) {
     logo_start = 0;
 }
 
+// ---- the prepared game's RomFS (romfs.inc): its AES and its LZ4, as the module runs them ------------
+static void rom_test(void) {
+    // FIPS-197's example (appendix C.1): AES-128
+    u8 key[16], plain[16], round[176];
+    for (int k = 0; k < 16; k++) key[k] = (u8)k, plain[k] = (u8)(k * 0x11);
+    static const u8 want[16] = {0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30, 0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a};
+    romKeyExpand(key, round);
+    RomV rk[11];
+    for (int r = 0; r < 11; r++) rk[r] = romLoad(round + 16 * r);
+    u8 got[16];
+    romStore(got, romEncrypt(rk, romLoad(plain)));
+    CHECK(!memcmp(got, want, 16));
+    // AES-CTR: a stretch decrypted at once, or from a place inside a block, gives the same bytes
+    memcpy(rom_round[1], round, 176);
+    static const u8 upper[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    static u8 whole[1000], part[1000];
+    for (int k = 0; k < 1000; k++) whole[k] = part[k] = (u8)(k * 13);
+    romCtr(1, upper, 0x4000, whole, 1000);
+    romCtr(1, upper, 0x4000, part, 7);
+    romCtr(1, upper, 0x4007, part + 7, 500);
+    romCtr(1, upper, 0x4000 + 507, part + 507, 493);
+    CHECK(!memcmp(whole, part, 1000));
+    romCtr(1, upper, 0x4000, whole, 1000);  // (twice: the bytes as they were)
+    int same = 1;
+    for (int k = 0; k < 1000; k++) same &= whole[k] == (u8)(k * 13);
+    CHECK(same);
+    // LZ4: literals, then a match that overlaps itself, then the last literals
+    static const u8 block[] = {0x34, 'a', 'b', 'c', 0x03, 0x00, 0x50, 'x', 'y', 'z', 'w', '!'};
+    u8 out[32];
+    CHECK(romLz4(block, sizeof block, out, 16) == 16 && !memcmp(out, "abcabcabcabxyzw!", 16));
+    CHECK(romLz4(block, sizeof block, out, 10) == -1);  // (more than the room it's given)
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    rom_test();
     for (u32 k = 0; k < DLC_SIZE; k++) dlc[k] = (u8)(k * 7 + (k >> 8));
     // what the menu writes into the module
     static const char dir[] = "/nx2-flow/games/Some Game/aoc";

@@ -244,6 +244,7 @@ static void romKeyExpand(const u8 key[16], u8 out[176]) {
 }
 
 typedef u8 RomV __attribute__((vector_size(16)));
+#ifdef __aarch64__
 static inline RomV romAese(RomV s, RomV k) {
     __asm__("aese %0.16b, %1.16b" : "+w"(s) : "w"(k));
     return s;
@@ -253,6 +254,30 @@ static inline RomV romAesmc(RomV s) {
     __asm__("aesmc %0.16b, %1.16b" : "=w"(r) : "w"(s));
     return r;
 }
+#else
+// (the host test's, tests/aoc_test.c: the same two steps in plain C. AESE: the round key added, then SubBytes and ShiftRows;
+// AESMC: MixColumns. The state's byte 4 * column + row)
+static inline RomV romAese(RomV s, RomV k) {
+    s ^= k;
+    RomV r;
+    for (int c = 0; c < 4; c++)
+        for (int w = 0; w < 4; w++) r[4 * c + w] = rom_sbox[s[4 * ((c + w) & 3) + w]];
+    return r;
+}
+static inline RomV romAesmc(RomV s) {
+    RomV r;
+    for (int c = 0; c < 4; c++) {
+        const u8 a0 = s[4 * c], a1 = s[4 * c + 1], a2 = s[4 * c + 2], a3 = s[4 * c + 3];
+#define ROM_X2(v) ((u8)(((v) << 1) ^ (((v) & 0x80) ? 0x1B : 0)))
+        r[4 * c] = (u8)(ROM_X2(a0) ^ ROM_X2(a1) ^ a1 ^ a2 ^ a3);
+        r[4 * c + 1] = (u8)(a0 ^ ROM_X2(a1) ^ ROM_X2(a2) ^ a2 ^ a3);
+        r[4 * c + 2] = (u8)(a0 ^ a1 ^ ROM_X2(a2) ^ ROM_X2(a3) ^ a3);
+        r[4 * c + 3] = (u8)(ROM_X2(a0) ^ a0 ^ a1 ^ a2 ^ ROM_X2(a3));
+#undef ROM_X2
+    }
+    return r;
+}
+#endif
 static inline RomV romLoad(const u8* p) {
     RomV v;
     __builtin_memcpy(&v, p, 16);
