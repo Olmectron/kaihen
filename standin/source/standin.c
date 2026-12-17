@@ -275,6 +275,7 @@ static u32 standinAnswer(u8* m, u32 h) {
 }
 
 static void aocNoteService(const char* name, const u8* m);  // (below, "the game's add-on content on the SD card")
+static void romNoteService(const char* name, const u8* m);  // (below, romfs.inc: the game's RomFS from its NSP)
 
 // ---- the console's startup logo ---------------------------------------------
 // A title's control data says who takes the startup logo off the screen: the
@@ -406,6 +407,7 @@ static u32 sendReal(u8* m, u64 size, u32 h, int user_buffer) {
     const u32 said = q ? (answer ? rd32(answer + 8) : 0) : shortResult(m);
     if (!said) logoNoteService(name, m);
     if (!said) aocNoteService(name, m);  // (the add-on content service's session, given: its requests are the module's to see)
+    if (!said) romNoteService(name, m);  // (fsp-srv's, for a prepared game: its data storage is the module's to give)
     if (RESULT_VALUE(said) != 0x1015) return rc;
     for (u32 k = 0; k < 8; k++)
         if (name[k] && (name[k] < 0x20 || name[k] >= 0x7F)) return rc;
@@ -1246,6 +1248,9 @@ __attribute__((noinline)) static int aocTry(u8* m, u64 size, u32 h, int user_buf
     return aocOpenStorage(m, d + 16, 1, out);
 }
 
+// ---- the game's own RomFS from its NSP on the SD card: romfs.inc -------------
+#include "romfs.inc"
+
 #if defined(STANDIN_DIAG) && (STANDIN_DIAG == 7 || STANDIN_DIAG == 8 || STANDIN_DIAG == 9)
 // (builds 7 to 9: build 6 without hooks.s. Its entries and trampolines are these, never run)
 void standinEntry16(void) {}
@@ -1300,6 +1305,7 @@ __attribute__((visibility("hidden"))) void standinSvc(u64* r, u32 n) {
         const u32 h = (u32)r[0];
         u32 saved = 0;
         if (STOOD_HANDLE(h)) r[0] = standinAnswer(tls(), h);
+        else if (romTry(tls(), 0x100, h, 0, &saved)) r[0] = saved;
         else if (aocTry(tls(), 0x100, h, 0, &saved)) r[0] = saved;
         else if (deviceTry(tls(), 0x100, h, 0, &saved)) r[0] = saved;
         else if (savesTry(tls(), 0x100, h, 0, &saved)) r[0] = saved;
@@ -1311,6 +1317,7 @@ __attribute__((visibility("hidden"))) void standinSvc(u64* r, u32 n) {
         u8* m = (u8*)r[0];
         u32 saved = 0;
         if (STOOD_HANDLE(h)) r[0] = standinAnswer(m, h);
+        else if (r[1] >= 0x100 && romTry(m, r[1], h, 1, &saved)) r[0] = saved;
         else if (r[1] >= 0x100 && aocTry(m, r[1], h, 1, &saved)) r[0] = saved;
         else if (r[1] >= 0x100 && deviceTry(m, r[1], h, 1, &saved)) r[0] = saved;
         else if (r[1] >= 0x100 && savesTry(m, r[1], h, 1, &saved)) r[0] = saved;
@@ -1318,6 +1325,11 @@ __attribute__((visibility("hidden"))) void standinSvc(u64* r, u32 n) {
         return;
     }
     case 0x16:
+        if (ROM_HANDLE(r[0])) {  // one of the module's storages of the game's RomFS closed
+            romStorageFree((u32)r[0] & 0xFFFF);
+            r[0] = 0;
+            return;
+        }
         if (AOC_HANDLE(r[0])) {  // one of the module's storages closed
             aocStorageFree((u32)r[0] & 0xFFFF);
             r[0] = 0;
@@ -1333,7 +1345,7 @@ __attribute__((visibility("hidden"))) void standinSvc(u64* r, u32 n) {
             r[0] = 0;
             return;
         }
-        if (!STOOD_HANDLE(r[0])) aocSessionDrop((u32)r[0]);  // (a session of aoc:u closed: its number may be another's next)
+        if (!STOOD_HANDLE(r[0])) aocSessionDrop((u32)r[0]), romSessionDrop((u32)r[0]);  // (a session of aoc:u closed: its number may be another's next)
         r[0] = STOOD_HANDLE(r[0]) ? 0 : svcCloseHandle((Handle)r[0]);
         return;
     case 0x12:
@@ -1802,6 +1814,14 @@ __attribute__((visibility("hidden"))) void standinInit(void) {
     if (standinSaves.dir[0] && !patched) svcExitProcess();
     savesOpen();
     if (patched) aocOpen();
+    // (a prepared game: its RomFS is nowhere but in its NSP, and without the module the game would be given the title's. Ended
+    // here instead, before its main, when it can't be served; why is in the log on the card, when the card could be opened)
+    if (standinRom.map[0]) {
+        const int card = sdOpen();
+        if (card) romLogOpen();
+        if (!patched) romSay("[romfs] the SDK's calls couldn't be patched: the game can't be given its files; ended\n", 0, 0, 0);
+        if (!card || !patched || !romOpen()) svcExitProcess();
+    }
     logo_start = armGetSystemTick();
 #ifdef STANDIN_SDPROBE
     sdProbe();
