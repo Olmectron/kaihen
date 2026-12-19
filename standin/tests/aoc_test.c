@@ -29,7 +29,7 @@ u32 standinTrampolines[64 * 4];
 
 enum {
     H_SM_GAME = 0x1001, H_AOC = 0x1002, H_FSP = 0x1003, H_RO = 0x1004, H_HEN = 0x1005, H_ROOT = 0x1006, H_SD = 0x1007,
-    H_FILE = 0x1008, H_AOC_COPY = 0x1009, H_OE = 0x100A,
+    H_FILE = 0x1008, H_AOC_COPY = 0x1009, H_OE = 0x100A, H_ACC = 0x100B, H_ACC_COPY = 0x100C,
 };
 Result nnSmInitialize(void) __asm__("_ZN2nn2sm10InitializeEv");
 void nnSmFinalize(void) __asm__("_ZN2nn2sm8FinalizeEv");
@@ -55,7 +55,7 @@ void* armGetTls(void) { return tls_image; }
 static u8 dlc[DLC_SIZE];
 static char opened_path[0x301];
 static u32 closed_handles[16], closed_count;
-static u32 aoc_requests, fsp_requests;  // (what reached the real services)
+static u32 acc_requests, aoc_requests, fsp_requests;  // (what reached the real services)
 static u32 oe_ends;                     // (times appletOE was asked for the logo's end)
 static int fsp_denies_device;           // (the title lacks DeviceSaveData: a device save's open is refused for it)
 static int aoc_domain;                  // (the real aoc:u made a domain: its manager is object 7)
@@ -113,7 +113,7 @@ static Result server(u8* m, u32 h) {
     case H_SM_GAME: {  // GetServiceHandle(name): aoc:u, fsp-srv
         char name[9] = {0};
         memcpy(name, raw, 8);
-        serve(m, 0, 0, NULL, 0, 0, !strcmp(name, "aoc:u") ? H_AOC : !strcmp(name, "appletOE") ? H_OE : H_FSP, 0);
+        serve(m, 0, 0, NULL, 0, 0, !strcmp(name, "aoc:u") ? H_AOC : !strcmp(name, "appletOE") ? H_OE : !strncmp(name, "acc:", 4) ? H_ACC : H_FSP, 0);
         return 0;
     }
     case H_RO:
@@ -169,6 +169,15 @@ static Result server(u8* m, u32 h) {
             return 0;
         }
         serve(m, aoc_domain && type != 5, 0x7777, NULL, 0, 0, 0, 0);
+        return 0;
+    case H_ACC:
+    case H_ACC_COPY:
+        acc_requests++;
+        if (type == 5 && cmd == 2) {  // CloneCurrentObject
+            serve(m, 0, 0, NULL, 0, 0, H_ACC_COPY, 0);
+            return 0;
+        }
+        serve(m, domain, 0x6666, NULL, 0, 0, 0, 0);
         return 0;
     case H_OE:  // (a domain: 3 its own object, 4 the application's proxy, 5 its IApplicationFunctions)
         CHECK(domain);
@@ -407,6 +416,53 @@ static void testDevice(void) {
     printf("the device's save, refused for the title\n");
 }
 
+/// The save's thumbnail: answered as done with the saves on the card, the service's otherwise; the service's other commands are its own.
+static void testThumbnail(void) {
+    const int had = save_state;
+    static u8 picture[0x40];
+    const u64 uid[2] = {0x1122, 0x3344};
+    CmifResponse res;
+    u8* const buffers[2] = {tls_image, user_buffer};
+    u8* m = tls_image;
+    // the title's own saves: its picture is theirs too
+    save_state = 0;
+    CHECK(getService(m, "acc:u0") == H_ACC && !accSession(H_ACC));
+    make(m, 0, 111, uid, 16, NULL, 0, 0);
+    CHECK(send(m, H_ACC) == 0 && answered(m, 0, 0, &res) == 0x6666 && acc_requests == 1);
+    // the game's on the card
+    save_state = 1;
+    CHECK(getService(m, "acc:u0") == H_ACC && accSession(H_ACC));
+    acc_requests = 0;
+    for (int b = 0; b < 2; b++)
+        for (u32 object = 0; object <= 1; object++)
+            for (u32 cmd = 108; cmd <= 113; cmd++) {
+                m = buffers[b];
+                memset(m, 0, 0x100);
+                CmifRequestFormat fmt = {.object_id = object, .request_id = cmd, .data_size = 16, .num_in_buffers = cmd == 110, .send_pid = cmd == 109};
+                CmifRequest req = cmifMakeRequest(m, fmt);
+                memcpy(req.data, uid, 16);
+                if (cmd == 110) cmifRequestInBuffer(&req, picture, sizeof picture, HipcBufferMode_Normal);
+                const u32 before = acc_requests;
+                const int mine = cmd == 110 || cmd == 111;
+                CHECK(send(m, H_ACC) == 0 && answered(m, object, 0, &res) == (mine ? 0u : 0x6666u));
+                CHECK(acc_requests == before + !mine);
+            }
+    // another service's same command goes to it
+    m = tls_image;
+    const u32 fsp = fsp_requests;
+    make(m, 0, 110, uid, 16, NULL, 0, 0);
+    CHECK(send(m, H_FSP) == 0 && answered(m, 0, 0, &res) == 0x8888 && fsp_requests == fsp + 1);
+    // a copy of the session, and both closed
+    cmifMakeControlRequest(m, 2, 0);
+    CHECK(send(m, H_ACC) == 0 && accSession(H_ACC_COPY) && accSession(H_ACC));
+    closeHandle(H_ACC), closeHandle(H_ACC_COPY);
+    CHECK(!accSession(H_ACC) && !accSession(H_ACC_COPY));
+    make(m, 0, 111, uid, 16, NULL, 0, 0);
+    CHECK(send(m, H_ACC) == 0 && answered(m, 0, 0, &res) == 0x6666);
+    save_state = had;
+    printf("the save's thumbnail\n");
+}
+
 static u32 usedStorages(void) {
     u32 n = 0;
     for (u32 k = 0; k < AOC_STORAGES; k++) n += aoc_storages[k].used;
@@ -619,6 +675,7 @@ int main(void) {
     CHECK(aocSessionFind(H_AOC, &r) >= 0 && r == 0);
 
     testDevice();
+    testThumbnail();
 
     testLogo(1, 0), testLogo(0, 0), testLogo(1, 1), testLogo(0, 1);
     testLogoBySdk();

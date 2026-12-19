@@ -275,6 +275,7 @@ static u32 standinAnswer(u8* m, u32 h) {
 }
 
 static void aocNoteService(const char* name, const u8* m);  // (below, "the game's add-on content on the SD card")
+static void accNoteService(const char* name, const u8* m);  // (below: the save's thumbnail)
 static void romNoteService(const char* name, const u8* m);  // (below, romfs.inc: the game's RomFS from its NSP)
 
 // ---- the console's startup logo ---------------------------------------------
@@ -407,6 +408,7 @@ static u32 sendReal(u8* m, u64 size, u32 h, int user_buffer) {
     const u32 said = q ? (answer ? rd32(answer + 8) : 0) : shortResult(m);
     if (!said) logoNoteService(name, m);
     if (!said) aocNoteService(name, m);  // (the add-on content service's session, given: its requests are the module's to see)
+    if (!said) accNoteService(name, m);  // (the account service's: the save's thumbnail is asked of it)
     if (!said) romNoteService(name, m);  // (fsp-srv's, for a prepared game: its data storage is the module's to give)
     if (RESULT_VALUE(said) != 0x1015) return rc;
     for (u32 k = 0; k < 8; k++)
@@ -1248,6 +1250,78 @@ __attribute__((noinline)) static int aocTry(u8* m, u64 size, u32 h, int user_buf
     return aocOpenStorage(m, d + 16, 1, out);
 }
 
+// ---- the save's thumbnail ------------------------------------------------------
+// A game may give its save a picture (StoreSaveDataThumbnail, 110) or take it
+// away (ClearSaveDataThumbnail, 111). That goes to the account service, not
+// through the file system: the system keeps it for the title the game runs in
+// the place of, and shows it where the title's users are chosen. With the
+// saves served from the card both are answered here as done, and the title's
+// own picture stays. With the title's own saves they go to the service.
+#define ACC_SESSIONS 8
+static u32 acc_sessions[ACC_SESSIONS];  // sessions of acc:u0, acc:u1 or acc:su (0: a free place)
+
+static void accSessionAdd(u32 h) {
+    if (!h) return;
+    aocTake();
+    int at = -1;
+    for (int k = 0; k < ACC_SESSIONS && at < 0; k++)
+        if (acc_sessions[k] == h) at = k;
+    for (int k = 0; k < ACC_SESSIONS && at < 0; k++)
+        if (!acc_sessions[k]) at = k;
+    if (at >= 0) acc_sessions[at] = h;
+    aocGive();
+}
+static int accSession(u32 h) {
+    for (int k = 0; k < ACC_SESSIONS; k++)
+        if (h && __atomic_load_n(&acc_sessions[k], __ATOMIC_RELAXED) == h) return 1;
+    return 0;
+}
+static void accSessionDrop(u32 h) {
+    if (!accSession(h)) return;
+    aocTake();
+    for (int k = 0; k < ACC_SESSIONS; k++)
+        if (acc_sessions[k] == h) acc_sessions[k] = 0;
+    aocGive();
+}
+/// The session an answer hands over (0: none).
+static u32 accMoved(const u8* m) {
+    if (!(rd32(m + 4) >> 31)) return 0;
+    const u32 special = rd32(m + 8);
+    return (special >> 5 & 15) ? rd32(m + 12 + ((special & 1) ? 8 : 0) + 4 * (special >> 1 & 15)) : 0;
+}
+/// SM's answer giving the SDK a session: kept when the service is the account one.
+static void accNoteService(const char* name, const u8* m) {
+    if (save_state == 1 && starts(name, "acc:")) accSessionAdd(accMoved(m));
+}
+
+/// A request to the account service. 1: answered here; 0: for the service.
+__attribute__((noinline)) static int accTry(u8* m, u64 size, u32 h, int user_buffer, u32* out) {
+    if (save_state != 1 || !accSession(h)) return 0;
+    const u32 type = rd32(m) & 0xFFFF;
+    u32 end;
+    const u32 at = aocData(m, &end);
+    if (at + 16 > 0x100 || end > (user_buffer ? size : 0x100) || at + 16 > end) return 0;
+    const u8* d = m + at;
+    if (type == 5 || type == 7) {  // a copy of the session is the account service's too
+        if (rd32(d) != SFCI || (rd32(d + 8) != 2 && rd32(d + 8) != 4)) return 0;
+        *out = saveSend(m, size, h, user_buffer);
+        const u8* s = *out ? 0 : payload(m, "SFCO");
+        if (s && !rd32(s + 8)) accSessionAdd(accMoved(m));
+        return 1;
+    }
+    if (type != 4 && type != 6) return 0;
+    int domain = 0;
+    if (rd32(d) != SFCI) {
+        if (d[0] != 1 || at + 32 > 0x100 || at + 32 > end || rd32(d + 16) != SFCI) return 0;
+        d += 16, domain = 1;
+    }
+    const u32 cmd = rd32(d + 8);
+    if (cmd != 110 && cmd != 111) return 0;
+    aocAnswer(m, domain, 0, 0, 0, 0, 0);
+    *out = 0;
+    return 1;
+}
+
 // ---- the game's own RomFS from its NSP on the SD card: romfs.inc -------------
 #include "romfs.inc"
 
@@ -1307,6 +1381,7 @@ __attribute__((visibility("hidden"))) void standinSvc(u64* r, u32 n) {
         if (STOOD_HANDLE(h)) r[0] = standinAnswer(tls(), h);
         else if (romTry(tls(), 0x100, h, 0, &saved)) r[0] = saved;
         else if (aocTry(tls(), 0x100, h, 0, &saved)) r[0] = saved;
+        else if (accTry(tls(), 0x100, h, 0, &saved)) r[0] = saved;
         else if (deviceTry(tls(), 0x100, h, 0, &saved)) r[0] = saved;
         else if (savesTry(tls(), 0x100, h, 0, &saved)) r[0] = saved;
         else r[0] = sendReal(tls(), 0x100, h, 0);
@@ -1319,6 +1394,7 @@ __attribute__((visibility("hidden"))) void standinSvc(u64* r, u32 n) {
         if (STOOD_HANDLE(h)) r[0] = standinAnswer(m, h);
         else if (r[1] >= 0x100 && romTry(m, r[1], h, 1, &saved)) r[0] = saved;
         else if (r[1] >= 0x100 && aocTry(m, r[1], h, 1, &saved)) r[0] = saved;
+        else if (r[1] >= 0x100 && accTry(m, r[1], h, 1, &saved)) r[0] = saved;
         else if (r[1] >= 0x100 && deviceTry(m, r[1], h, 1, &saved)) r[0] = saved;
         else if (r[1] >= 0x100 && savesTry(m, r[1], h, 1, &saved)) r[0] = saved;
         else r[0] = sendReal(m, r[1], h, 1);
@@ -1345,7 +1421,7 @@ __attribute__((visibility("hidden"))) void standinSvc(u64* r, u32 n) {
             r[0] = 0;
             return;
         }
-        if (!STOOD_HANDLE(r[0])) aocSessionDrop((u32)r[0]), romSessionDrop((u32)r[0]);  // (a session of aoc:u closed: its number may be another's next)
+        if (!STOOD_HANDLE(r[0])) aocSessionDrop((u32)r[0]), accSessionDrop((u32)r[0]), romSessionDrop((u32)r[0]);  // (a session of aoc:u closed: its number may be another's next)
         r[0] = STOOD_HANDLE(r[0]) ? 0 : svcCloseHandle((Handle)r[0]);
         return;
     case 0x12:
