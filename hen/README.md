@@ -30,6 +30,8 @@ missing key or a value that does not parse, HEN uses the default
 | `hbloader` | `override_key` | `R` | The button that, held when a game starts, opens hbmenu: `A`, `B`, `X`, `Y`, `LS`, `RS`, `L`, `R`, `ZL`, `ZR`, `PLUS`, `MINUS`, `DLEFT`, `DUP`, `DRIGHT` or `DDOWN`, as in Atmosphère's `override_config.ini`. Atmosphère's `!` (hbmenu unless the button is held) is not supported. |
 | `log` | `sd` | `0` | `1`/`true`: HEN appends its diagnostics to `sdmc:/kaihen/hen-log.txt` every two seconds. `0`/`false`: no log. |
 | `diag` | `heartbeat` | `0` | (nx2 fork) The seconds, 1 to 3600, between two lines that HEN appends to `sdmc:/kaihen/heartbeat.txt`; `0`: none. See below. |
+| `rescue` | `buttons` | `0` | (nx2 fork) `1`/`true`: L + R + ZL + ZR + down held for five seconds on one controller ends the running application. See below. |
+| `rescue` | `file` | `0` | (nx2 fork) `1`/`true`: a file `sdmc:/kaihen/end-application`, put there over the network, does the same; HEN deletes it. |
 | `diag` | `reads` | `0` | (nx2 fork) `1`/`true`, with `heartbeat`: LayeredFS notes the reads it is serving, and the heartbeat writes the slow ones. Needs the fork's RO. |
 
 A game's own section, `[game.<program ID>]` with the program ID in 16 hex
@@ -66,6 +68,13 @@ RomFS and of a file of the card for it, and the heartbeat adds the count,
 the longest read and every read that has been in flight for over a second
 (`IN FLIGHT`). The notes start with the first game that has mods. Both are
 off by default, and a change applies at HEN's next start.
+
+`[rescue]` (nx2 fork) is for an application that hangs with HOME dead too.
+HEN is a process of its own and goes on running then, so a thread of its own
+asks PM to end the application: the console shows its "the software was
+closed" message and goes back to HOME. `hen-log.txt` says who asked and what
+was ended. It cannot help when a system module aborts, as that stops the
+whole console. Both ways are off by default.
 
 ## Control interface
 

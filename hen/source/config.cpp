@@ -182,6 +182,10 @@ bool applySetting(Text section, Text key, Text value, KaihenConfig* config) {
         return parseSeconds(value, &config->diag_heartbeat);
     if (section.equals("diag") && key.equals("reads"))
         return parseBool(value, &config->diag_reads);
+    if (section.equals("rescue") && key.equals("buttons"))
+        return parseBool(value, &config->rescue_buttons);
+    if (section.equals("rescue") && key.equals("file"))
+        return parseBool(value, &config->rescue_file);
     return true;
 }
 

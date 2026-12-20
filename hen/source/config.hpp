@@ -86,6 +86,10 @@ struct KaihenConfig {
     /// [diag] reads: with the heartbeat, the LayeredFS resident notes the
     /// reads it is serving, and the heartbeat writes the slow ones.
     bool diag_reads = false;
+    /// (nx2 fork; rescue.hpp) [rescue] buttons, file: the two ways to have
+    /// HEN end an application that hangs.
+    bool rescue_buttons = false;
+    bool rescue_file = false;
 };
 
 /// What parseKaihenConfig found that it did not use.

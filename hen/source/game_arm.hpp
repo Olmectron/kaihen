@@ -77,6 +77,8 @@ class GameArm {
     /// Takes a session with a new RO, before game arming has used the old.
     Result replaceReaderSession(Handle session);
     bool started() const { return started_; }
+    /// (nx2 fork) Whether the controllers can be read.
+    bool inputReady() const { return input_ready_; }
     void step();
     HenGameStatus status() const;
 

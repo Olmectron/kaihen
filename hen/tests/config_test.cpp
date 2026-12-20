@@ -161,9 +161,21 @@ void testModulesAndGames() {
     assert(many.game_count == KaihenMaxGameSections && problems.ignored_game_sections == 1);
 }
 
+/// (nx2 fork) [rescue]: both ways off unless asked for.
+void testRescue() {
+    KaihenConfigProblems problems;
+    KaihenConfig config = parse("", &problems);
+    assert(!config.rescue_buttons && !config.rescue_file);
+    config = parse("[rescue]\nbuttons = 1\nfile = true\n", &problems);
+    assert(config.rescue_buttons && config.rescue_file && !problems.invalid_values);
+    config = parse("[rescue]\nbuttons = 2\n", &problems);
+    assert(!config.rescue_buttons && problems.invalid_values == 1);
+}
+
 } // namespace
 
 int main() {
+    testRescue();
     testDefaults();
     testSettings();
     testLogSetting();
