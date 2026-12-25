@@ -525,7 +525,8 @@ static u32 askFs(u8* m, u32 object, u32 cmd, u16 index, u64* first, u64* second)
     return rc;
 }
 static void forget(void) {  // (as the module starts, with the saves on the card)
-    save_state = 1, save_user_count = 0, sd_count = 0, am_handle = am_object = 0, save_fs = save_fs_object = 0;
+    save_state = 1, save_user_count = 0, sd_count = 0, am_handle = am_object = 0;
+    memset(fs_sessions, 0, sizeof fs_sessions);
     memset(am_data, 0, sizeof am_data), memset(am_journal, 0, sizeof am_journal);
     memset(save_users, 0, sizeof save_users), memset(save_slots, 0, sizeof save_slots), memset(cache_made, 0, sizeof cache_made);
 }
@@ -578,8 +579,13 @@ static void testStorages(void) {
             CHECK(!openKind(m, object, 1, 4, 0, 0, &result) && result == 0x8888);
             CHECK(!openKind(m, object, 3, 4, 1, 0, &result) && result == 0x8888);
             CHECK(!openKind(m, object, 3, 1, 0, 7, &result) && result == 0x8888);
-            // cache storage 0 is always there; another isn't until the game makes it, or its folder is there from an earlier start
+            // cache storage 0 is always there; another isn't until the game makes it, or its folder is there from an earlier start.
+            // (While no request of the applet manager's was seen, any is)
             forget();
+            openKind(m, object, 1, 5, 3, 0, &result);
+            CHECK(!result && sd_count == 2 && cardAsked(0, 2, SAVES "/cache") && cardAsked(1, 2, SAVES "/cache/0003"));
+            forget();
+            am_handle = 0x99;
             openKind(m, object, 1, 5, 0, 0, &result);
             CHECK(!result && sd_count == 2 && cardAsked(0, 2, SAVES "/cache") && cardAsked(1, 2, SAVES "/cache/0000"));
             openKind(m, object, 4, 5, 0x1a2, 0, &result);
@@ -608,10 +614,13 @@ static void testStorages(void) {
                 s64 size, journal;
             } make_it = {2, {0xEEEE, 0xEEEE, 0xEEEE}, 0x1234000, 0x56000};
             u32 before = oe_saves;
-            am_cache_says = 0, am_cache_needs = 0;  // (the title has one: the system's answer)
-            CHECK(askAm(m, object, 27, &make_it, sizeof make_it, &one, &two) == 0 && one == 0x100000 && oe_saves == before + 1);
-            am_cache_says = 0x1015;  // (another service's refusal)
-            CHECK(askAm(m, object, 27, &make_it, sizeof make_it, &one, &two) == 0x1015 && !sd_count);
+            am_cache_says = 0x1015, am_cache_needs = 0;  // (another service's refusal)
+            CHECK(askAm(m, object, 27, &make_it, sizeof make_it, &one, &two) == 0x1015 && !sd_count && !cache_made[0].used);
+            am_cache_says = 0;  // (the title has one: the system's answer. The game's own is there from then on, known or not)
+            CHECK(askAm(m, object, 27, &make_it, sizeof make_it, &one, &two) == 0 && one == 0x100000 && oe_saves == before + 2 && !sd_count);
+            am_handle = 0x99;
+            openKind(m, object, 1, 5, 2, 0, &result);
+            CHECK(!result && sd_count == 2 && cardAsked(1, 2, SAVES "/cache/0002"));
             for (int k = 0; k < 2; k++) {  // (2002-6069: the title declares none. Or done, with more room needed)
                 forget();
                 am_cache_says = k ? 0 : 0x2F6A02, am_cache_needs = k ? 0x40 : 0;
@@ -619,23 +628,53 @@ static void testStorages(void) {
                 CHECK(sd_count == 2 && cardAsked(0, 2, SAVES "/cache") && cardAsked(1, 2, SAVES "/cache/0002"));
             }
             CHECK(oe_saves == before + 4);
-            // (its size and its end, on a session not known: over a refusal of the file system's alone)
+            am_handle = 0x99;
+            // (its size and its end, on a session not known: the size over a refusal of the file system's alone, the end never)
             CHECK(askFs(m, object, 34, 2, &one, &two) == 0x8888 && askFs(m, object, 33, 2, &one, &two) == 0x8888 && sd_count == 2);
             fsp_denies_device = 1;
             CHECK(askFs(m, object, 34, 2, &one, &two) == 0 && one == 0x1234000 && two == 0x56000);
-            CHECK(askFs(m, object, 34, 3, &one, &two) == 0 && one == 0x80000000ull);
+            CHECK(askFs(m, object, 34, 3, &one, &two) == 0x7D402);  // (never made)
+            sd_count = 0;
+            CHECK(askFs(m, object, 33, 2, &one, &two) == 0x7D402 && !sd_count && cache_made[0].used);  // (the system's own refusal)
             fsp_denies_device = 0;
-            openKind(m, object, 1, 5, 2, 0, &result);
-            CHECK(!result);
-            // (on the one a save was opened by: here, and nothing sent)
+            at = openKind(m, object, 1, 5, 2, 0, &result);
+            CHECK(!result && fsSession(H_FSP));
+            // (on one known: here, and nothing sent)
             u32 fsp = fsp_requests;
             CHECK(askFs(m, object, 34, 2, &one, &two) == 0 && one == 0x1234000 && two == 0x56000);
-            sd_count = 0, sd_name_there = 0;
+            CHECK(askFs(m, object, 34, 3, &one, &two) == 0x7D402 && askFs(m, object, 34, 0xFFFF, &one, &two) == 0x7D402);
+            sd_name_there = 0;
+            CHECK(askFs(m, object, 34, 3, &one, &two) == 0 && one == 0x80000000ull && two == 0x80000000ull);  // (made in an earlier start)
+            sd_count = 0;
+            CHECK(askFs(m, object, 33, 2, &one, &two) == 0xE02 && !sd_count);  // (open)
+            memset(save_slots, 0, sizeof save_slots);
             CHECK(askFs(m, object, 33, 2, &one, &two) == 0 && sd_count == 1 && cardAsked(0, 4, SAVES "/cache/0002"));
             sd_name_there = 0x202;
             CHECK(askFs(m, object, 33, 2, &one, &two) == 0x7D402 && fsp_requests == fsp);
             openKind(m, object, 1, 5, 2, 0, &result);  // (gone)
             CHECK(result == 0x7D402);
+            // one at a time, made and deleted again and again: its place is given back
+            am_handle = H_OE, am_object = object;
+            for (u16 k = 1; k < 40; k++) {
+                struct {
+                    u16 index, pad[3];
+                    s64 size, journal;
+                } next = {k, {0}, 0x1000, 0x1000};
+                sd_name_there = 0x202;
+                CHECK(askAm(m, object, 27, &next, sizeof next, &one, &two) == 0 && (u32)one == 1);
+                openKind(m, object, 1, 5, k, 0, &result);
+                CHECK(!result);
+                memset(save_slots, 0, sizeof save_slots);
+                sd_name_there = 0, sd_count = 0;
+                CHECK(askFs(m, object, 33, k, &one, &two) == 0);
+            }
+            CHECK(save_user_count == 1);
+            // the card refuses the folder: the game is told there is no room, and has no storage
+            sd_name_there = 0x202, sd_folder_there = 0x3C02, sd_count = 0;
+            CHECK(askAm(m, object, 27, &make_it, sizeof make_it, &one, &two) == 0x3C02 && !cache_made[0].used);
+            openKind(m, object, 1, 5, 2, 0, &result);
+            CHECK(result == 0x7D402);
+            sd_folder_there = 0x402;
             // how large the user's save is, may be, and is made; and the console's, apart
             const struct {
                 u8 type, pad[7];
@@ -646,6 +685,7 @@ static void testStorages(void) {
                 u64 user[2];
                 s64 size, journal;
             } grow = {1, {0xEE}, {0, 7}, 0x90000000ll, 0x100000};
+            am_handle = am_object = 0;
             before = oe_saves;
             CHECK(askAm(m, object, 28, NULL, 0, &one, &two) == 0 && one == 0x100000 && oe_saves == before + 1);  // (not known yet: the title's)
             CHECK(askAm(m, object, 26, &mine, sizeof mine, &one, &two) == 0 && one == 0x40000000 && two == 0x40000000);
@@ -673,9 +713,10 @@ static void testStorages(void) {
                 logo_session = logo_functions = 0, logo_done = 0;
             }
             // the sessions closed: no longer known
-            am_handle = H_OE, am_object = object, save_fs = H_FSP, save_fs_object = object;
+            am_handle = H_OE, am_object = object;
+            fsSessionAdd(H_FSP);
             closeHandle(H_OE), closeHandle(H_FSP);
-            CHECK(!am_handle && !save_fs);
+            CHECK(!am_handle && !fsSession(H_FSP));
         }
     sd_kept = 0, sd_folder_there = sd_name_there = 0, am_cache_says = 0, am_cache_needs = 0;
     forget();

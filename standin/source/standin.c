@@ -276,6 +276,7 @@ static u32 standinAnswer(u8* m, u32 h) {
 
 static void aocNoteService(const char* name, const u8* m);  // (below, "the game's add-on content on the SD card")
 static void accNoteService(const char* name, const u8* m);  // (below: the save's thumbnail)
+static void fsNoteService(const char* name, const u8* m);   // (below: the saves)
 static void romNoteService(const char* name, const u8* m);  // (below, romfs.inc: the game's RomFS from its NSP)
 
 // ---- the console's startup logo ---------------------------------------------
@@ -410,6 +411,7 @@ static u32 sendReal(u8* m, u64 size, u32 h, int user_buffer) {
     if (!said) aocNoteService(name, m);  // (the add-on content service's session, given: its requests are the module's to see)
     if (!said) accNoteService(name, m);  // (the account service's: the save's thumbnail is asked of it)
     if (!said) romNoteService(name, m);  // (fsp-srv's, for a prepared game: its data storage is the module's to give)
+    if (!said) fsNoteService(name, m);   // (and with the saves on the card: the cache storages are asked of it by their index alone)
     if (RESULT_VALUE(said) != 0x1015) return rc;
     for (u32 k = 0; k < 8; k++)
         if (name[k] && (name[k] < 0x20 || name[k] >= 0x7F)) return rc;
@@ -481,6 +483,8 @@ __attribute__((used, visibility("hidden"))) const volatile char standinStorages[
 #define SAVE_USERS 16
 #define CACHE_MOST 8  // (cache storages at once: the rest of the places are the users', the console's and the temporary storage's)
 #define SAVE_NONE 0x7D402u  // 2002-1002, the file system's "not there"
+#define SAVE_LOCKED 0xE02u  // 2002-0007, its "in use"
+#define SAVE_FULL 0x3C02u   // 2002-0030, its "not enough space"
 enum { SaveFree, SaveFs, SaveObject };
 enum { SAVE_OF_USER = -1, SAVE_TEMPORARY = -2 };
 static struct {
@@ -498,7 +502,8 @@ static u32 save_user_count;
 static Handle save_sd;  // the SD card's file system
 static int save_state;  // 0: no folder set; 1: served; 2: a folder set, and the card not reached
 static u8 save_lock;
-static u32 save_fs, save_fs_object;  // the fsp-srv session (and its object, in a domain) a save was last opened by
+#define FS_SESSIONS 16
+static u32 fs_sessions[FS_SESSIONS];  // sessions of fsp-srv: given by its name, copied, or that a save was opened by (0: a free place)
 static struct {  // the cache storages the game made in this run
     u16 index;
     u8 used;
@@ -511,6 +516,47 @@ static void saveTake(void) {
 }
 static void saveGive(void) { __atomic_clear(&save_lock, __ATOMIC_RELEASE); }
 static u64 rd64(const u8* p) { return (u64)rd32(p) | (u64)rd32(p + 4) << 32; }
+
+static u32 accMoved(const u8* m);                  // (below: the session an answer hands over)
+static int romSessionFind(u32 h, u32* root);       // (romfs.inc: a prepared game's sessions of fsp-srv are kept there as well)
+static int fsSession(u32 h) {
+    for (int k = 0; k < FS_SESSIONS; k++)
+        if (h && __atomic_load_n(&fs_sessions[k], __ATOMIC_RELAXED) == h) return 1;
+    return 0;
+}
+static int fsKnown(u32 h) {
+    u32 root;
+    return fsSession(h) || romSessionFind(h, &root) >= 0;
+}
+static void fsSessionAdd(u32 h) {
+    if (!h || fsSession(h)) return;
+    saveTake();
+    int at = -1;
+    for (int k = 0; k < FS_SESSIONS && at < 0; k++)
+        if (!fs_sessions[k]) at = k;
+    if (at >= 0) fs_sessions[at] = h;
+    saveGive();
+}
+static void fsSessionDrop(u32 h) {
+    if (!fsSession(h)) return;
+    saveTake();
+    for (int k = 0; k < FS_SESSIONS; k++)
+        if (fs_sessions[k] == h) fs_sessions[k] = 0;
+    saveGive();
+}
+/// SM's answer giving the SDK a session: kept when the service is fsp-srv.
+static void fsNoteService(const char* name, const u8* m) {
+    if (save_state == 1 && same8(name, "fsp-srv")) fsSessionAdd(accMoved(m));
+}
+/// A control request on a session of fsp-srv's: a copy of it is fsp-srv's too. 1: sent (*out set).
+__attribute__((noinline)) static int fsControl(u8* m, u64 size, u32 h, int user_buffer, u32* out) {
+    const u8* q = payload(m, "SFCI");
+    if (!q || (rd32(q + 8) != 2 && rd32(q + 8) != 4)) return 0;
+    *out = sendReal(m, size, h, user_buffer);
+    const u8* s = *out ? 0 : payload(m, "SFCO");
+    if (s && !rd32(s + 8)) fsSessionAdd(accMoved(m));
+    return 1;
+}
 
 /// A request to the card's file system that brings one path: 2, a directory
 /// made (there already: 2002-0002); 4, one deleted with all that it holds; 13,
@@ -543,9 +589,12 @@ static u32 cachePath(char* p, int index) {
 /// Whether the game has a cache storage: its first always (the system makes
 /// that one itself, by the game's control data), another once the game made it,
 /// in this run or an earlier one (its folder is there). A game may try one index
-/// after another until it is told there is none.
-static int cacheThere(int index) {
-    int there = !index;
+/// after another until it is told there is none. While no request of the applet
+/// manager's was seen (the Switch modules' sessions aren't), what the game made
+/// isn't known either: any is there then, and made when it is opened.
+static u32 am_handle, am_object;  // the IApplicationFunctions that a request about the save's size came on
+__attribute__((noinline)) static int cacheThere(int index) {
+    int there = !index || (!am_handle && !logo_functions);
     saveTake();
     for (int k = 0; k < CACHE_MOST; k++) there |= cache_made[k].used && cache_made[k].index == index;
     saveGive();
@@ -555,69 +604,102 @@ static int cacheThere(int index) {
     return R_SUCCEEDED(savePathDo(7, p));
 }
 
+/// Whether a file system of the module's over a place of save_users is open.
+/// Called with the lock held.
+static int placeOpen(u32 at) {
+    for (int k = 0; k < SAVE_SLOTS; k++)
+        if (save_slots[k].kind == SaveFs && save_slots[k].user == at) return 1;
+    return 0;
+}
+
+/// A place of save_users given its folder's path. Called with the lock held.
+static void placeName(u32 at, u64 lo, u64 hi, int cache) {
+    char* p = save_users[at].prefix;
+    u32 n = 0;
+    for (; standinSaves.dir[n] && n < sizeof standinSaves.dir - 1; n++) p[n] = standinSaves.dir[n];
+    p[n++] = '/';
+    if (cache >= 0) {
+        n = cachePath(p, cache);
+    } else if (cache == SAVE_TEMPORARY) {
+        for (const char* t = "temp"; *t; t++) p[n++] = *t;
+    } else if (lo | hi) {
+        for (int half = 0; half < 2; half++)
+            for (int shift = 60; shift >= 0; shift -= 4) p[n++] = "0123456789abcdef"[((half ? lo : hi) >> shift) & 15];
+    } else {  // (the game's save for the console, no user's)
+        for (const char* name = "device"; *name; name++) p[n++] = *name;
+    }
+    p[n] = 0;
+    save_users[at].lo = lo, save_users[at].hi = hi, save_users[at].cache = cache, save_users[at].ready = 0;
+}
+
+/// A place's folder made on the card, a cache storage's parent ("<dir>/cache")
+/// first. 0 when it can't be. Called with the lock held.
+static int placeMake(u32 at) {
+    char* const p = save_users[at].prefix;
+    if (save_users[at].cache >= 0) {
+        u32 n = 0;
+        while (p[n]) n++;
+        p[n - 5] = 0;
+        const Result rc = saveMkdir(p);
+        p[n - 5] = '/';
+        if (R_FAILED(rc) && RESULT_VALUE(rc) != 0x402) return 0;
+    }
+    const Result rc = saveMkdir(p);
+    if (R_FAILED(rc) && RESULT_VALUE(rc) != 0x402) return 0;
+    // (temporary storage emptied, once: a game may take a file left by an earlier start for an error. Served all the same if a
+    // file couldn't be deleted: a game that needs it would end without it)
+    if (R_FAILED(rc) && save_users[at].cache == SAVE_TEMPORARY) savePathDo(13, p);
+    return 1;
+}
+
 /// The user's folder: its place in save_users, or -1. Made on the card; a
 /// folder that can't be made isn't served (and is tried again when asked).
-/// A cache storage (cache, its index): cachePath's, its parent made first; -1
-/// when the game never made it. Temporary storage (SAVE_TEMPORARY): "<dir>/temp".
+/// A cache storage (cache, its index): cachePath's; -1 when the game never made
+/// it. Temporary storage (SAVE_TEMPORARY): "<dir>/temp". The lock is held while
+/// the folder is made: another thread that opens it at the same time waits, and
+/// doesn't lose what it writes to a temporary storage being emptied.
 static int saveUser(u64 lo, u64 hi, int cache) {
-    if (cache > 0 && !cacheThere(cache)) return -1;
+    if (cache >= 0 && !cacheThere(cache)) return -1;
     saveTake();
-    int at = -1;
+    int at = -1, again = -1;  // (again: the place of a cache storage deleted since, or whose folder couldn't be made)
     u32 caches = 0;
     for (u32 k = 0; k < save_user_count; k++) {
         if (save_users[k].lo == lo && save_users[k].hi == hi && save_users[k].cache == cache) at = (int)k;
-        caches += save_users[k].cache >= 0;
+        if (save_users[k].cache < 0) continue;
+        if (save_users[k].ready || placeOpen(k)) caches++;
+        else again = (int)k;
     }
-    if (at < 0 && save_user_count < SAVE_USERS && (cache < 0 || caches < CACHE_MOST)) {
-        at = (int)save_user_count++;
-        char* p = save_users[at].prefix;
-        u32 n = 0;
-        for (; standinSaves.dir[n] && n < sizeof standinSaves.dir - 1; n++) p[n] = standinSaves.dir[n];
-        p[n++] = '/';
-        if (cache >= 0) {
-            n = cachePath(p, cache);
-        } else if (cache == SAVE_TEMPORARY) {
-            for (const char* t = "temp"; *t; t++) p[n++] = *t;
-        } else if (lo | hi) {
-            for (int half = 0; half < 2; half++)
-                for (int shift = 60; shift >= 0; shift -= 4) p[n++] = "0123456789abcdef"[((half ? lo : hi) >> shift) & 15];
-        } else {  // (the game's save for the console, no user's)
-            for (const char* name = "device"; *name; name++) p[n++] = *name;
-        }
-        p[n] = 0;
-        save_users[at].lo = lo, save_users[at].hi = hi, save_users[at].cache = cache, save_users[at].ready = 0;
+    if (at < 0 && (cache < 0 || caches < CACHE_MOST)) {
+        at = cache >= 0 && again >= 0 ? again : save_user_count < SAVE_USERS ? (int)save_user_count++ : -1;
+        if (at >= 0) placeName((u32)at, lo, hi, cache);
     }
-    const int ready = at >= 0 && save_users[at].ready;
+    if (at >= 0 && !save_users[at].ready) {
+        if (placeMake((u32)at)) save_users[at].ready = 1;
+        else at = -1;
+    }
     saveGive();
-    if (at < 0) return -1;
-    if (!ready) {
-        if (cache >= 0) {  // (its parent first, "<dir>/cache")
-            char parent[0x230];
-            u32 n = 0;
-            for (; save_users[at].prefix[n]; n++) parent[n] = save_users[at].prefix[n];
-            parent[n - 5] = 0;
-            const Result rc = saveMkdir(parent);
-            if (R_FAILED(rc) && RESULT_VALUE(rc) != 0x402) return -1;
-        }
-        if (cache == SAVE_TEMPORARY) {
-            // (emptied, once: a game may take a file left by an earlier start for an error. The lock is held for it, so that
-            // another thread that opens it at the same time doesn't lose what it writes. Served all the same if a file couldn't be
-            // deleted: a game that needs it would end without it)
-            saveTake();
-            Result rc = 0;
-            if (!save_users[at].ready) {
-                rc = saveMkdir(save_users[at].prefix);
-                if (RESULT_VALUE(rc) == 0x402) savePathDo(13, save_users[at].prefix), rc = 0;
-                if (R_SUCCEEDED(rc)) save_users[at].ready = 1;
-            }
-            saveGive();
-            return R_SUCCEEDED(rc) ? at : -1;
-        }
-        const Result rc = saveMkdir(save_users[at].prefix);
-        if (R_FAILED(rc) && RESULT_VALUE(rc) != 0x402) return -1;
-        save_users[at].ready = 1;
-    }
     return at;
+}
+
+/// A cache storage deleted, with its folder on the card: the result. Refused
+/// while it is open, as the system does.
+__attribute__((noinline)) static u32 cacheDelete(int index) {
+    char p[0x230];
+    cachePath(p, index);
+    saveTake();
+    for (u32 k = 0; k < save_user_count; k++) {
+        if (save_users[k].cache != index) continue;
+        if (placeOpen(k)) {
+            saveGive();
+            return SAVE_LOCKED;
+        }
+        save_users[k].ready = 0;  // (made again when it is next opened)
+    }
+    for (int k = 0; k < CACHE_MOST; k++)
+        if (cache_made[k].used && cache_made[k].index == index) cache_made[k].used = 0;
+    const Result rc = savePathDo(4, p);
+    saveGive();
+    return R_FAILED(rc) ? SAVE_NONE : 0;
 }
 
 static int saveSlot(u8 kind, u8 user, Handle real) {
@@ -819,7 +901,6 @@ __attribute__((noinline)) static u32 saveSession(u8* m, u64 size, int user_buffe
 #define AM_SIZE_FLOOR (1ll << 30)
 #define AM_SIZE_MAX (4ll << 30)
 static s64 am_data[2], am_journal[2];  // the most the game grew its save to: a user's, the console's
-static u32 am_handle, am_object;       // the IApplicationFunctions that 25 or 26 came on
 static int amKnown(u32 h, int domain, u32 object) {
     return (am_handle && h == am_handle && object == am_object) || (domain && logo_functions && h == logo_session && object == logo_functions);
 }
@@ -901,9 +982,10 @@ __attribute__((noinline)) static int amSizesTry(u8* m, u32 h, const u8* raw, con
 // (34, an index) is answered with them (or 2 GB each when not known, as the
 // game loader answers); and its DeleteCacheStorage (33, an index) deletes that
 // folder. A command's number and size don't tell its service, so each is
-// answered at once only on a session known (amKnown; the one a save was opened
-// by). On another it is sent on first, and answered over a refusal with a file
-// system result (module 2), or, for 27, when more room is said to be needed.
+// answered at once only on a session known (amKnown, fsKnown). On another, 27
+// and 34 are sent on first, and answered over a refusal with a file system
+// result (module 2), or, for 27, when more room is said to be needed; 33 is
+// left alone.
 
 /// The result in fsp-srv's or AM's answer in the message (domain or not); 0
 /// when it can't be read. *at: where the answer's header is, when 32 bytes from
@@ -917,58 +999,76 @@ static u32 answerResult(u8* m, u64 limit, u8** at) {
     return rd32(s + 8);
 }
 
+/// A cache storage the game made, noted with its sizes. 0: no more room for them.
+static int cacheNote(u16 index, s64 size, s64 journal) {
+    saveTake();
+    int at = -1;
+    for (int k = 0; k < CACHE_MOST; k++)
+        if (cache_made[k].used && cache_made[k].index == index) at = k;
+    for (int k = 0; k < CACHE_MOST && at < 0; k++)
+        if (!cache_made[k].used) at = k;
+    if (at >= 0) cache_made[at].index = index, cache_made[at].size = size, cache_made[at].journal = journal, cache_made[at].used = 1;
+    saveGive();
+    return at >= 0;
+}
+static void cacheForget(u16 index) {
+    saveTake();
+    for (int k = 0; k < CACHE_MOST; k++)
+        if (cache_made[k].used && cache_made[k].index == index) cache_made[k].used = 0;
+    saveGive();
+}
+/// A cache storage's sizes: as it was made, or 2 GB each when that isn't known.
+static void cacheSizes(u16 index, u8* data) {
+    put64(data, 0x80000000ll), put64(data + 8, 0x80000000ll);
+    saveTake();
+    for (int k = 0; k < CACHE_MOST; k++)
+        if (cache_made[k].used && cache_made[k].index == index) put64(data, cache_made[k].size), put64(data + 8, cache_made[k].journal);
+    saveGive();
+}
+
 /// 27 (AM's CreateCacheStorage: u16 index, then s64 size and s64 journal), and
 /// fsp-srv's 34 (GetCacheStorageSize) and 33 (DeleteCacheStorage), which bring a
 /// u16 index and no more. 1: answered (*out set).
 __attribute__((noinline)) static int cacheTry(u8* m, u64 size, u32 h, int user_buffer, const u8* raw, const u8* end, u32 cmd,
                                               int domain, u32* out) {
-    if (save_state != 1) return 0;
-    const int create = cmd == 27 && bareOf(m, raw, end, domain, 0x18);
-    if (!create && !((cmd == 33 || cmd == 34) && bareOf(m, raw, end, domain, 2))) return 0;
+    if (save_state != 1 || (cmd != 27 && cmd != 33 && cmd != 34) || !bareOf(m, raw, end, domain, cmd == 27 ? 0x18 : 2)) return 0;
+    const int create = cmd == 27;
     // (the bytes after 27's index aren't looked at: an SDK needn't clear them)
     const u16 index = (u16)(raw[0] | raw[1] << 8);
     const s64 want = create ? (s64)rd64(raw + 8) : 0, want_journal = create ? (s64)rd64(raw + 16) : 0;
-    const u32 object = domain ? rd32(raw - 28) : 0;
-    if (create ? !amKnown(h, domain, object) : !save_fs || h != save_fs || object != save_fs_object) {
+    if (create ? !amKnown(h, domain, domain ? rd32(raw - 28) : 0) : !fsKnown(h)) {
+        if (cmd == 33) return 0;
         *out = sendReal(m, size, h, user_buffer);
         if (*out) return 1;
         u8* answer = 0;
-        const u32 result = answerResult(m, user_buffer ? size : 0x100, &answer);
-        // (done, or not a file system's refusal: the answer as it came. 27 done, with the room still needed after the media)
-        if (result ? (result & 0x1FF) != 2 : !create || !answer || !rd64(answer + 24)) return 1;
+        const u32 said = answerResult(m, user_buffer ? size : 0x100, &answer);
+        if (said ? (said & 0x1FF) != 2 : !create || !answer || !rd64(answer + 24)) {
+            // (done, or not a file system's refusal: the answer as it came. 27 done, with nothing more needed: the title has the
+            // storage now, and the game is given its own from the card when it opens it)
+            if (!said && create && answer) cacheNote(index, want, want_journal);
+            return 1;
+        }
     }
     u8 data[16];
     zero(data, sizeof data);
     u32 result = 0;
-    saveTake();
-    int at = -1;
-    for (int k = 0; k < CACHE_MOST; k++)
-        if (cache_made[k].used && cache_made[k].index == index) at = k;
-    if (create) {
-        for (int k = 0; k < CACHE_MOST && at < 0; k++)
-            if (!cache_made[k].used) at = k;
-        if (at >= 0) cache_made[at].used = 1, cache_made[at].index = index, cache_made[at].size = want, cache_made[at].journal = want_journal;
+    if (cmd == 33) {
+        result = cacheDelete(index);
+    } else if (create) {
+        // (its folder made now: it is there at the next start too)
+        if (!cacheNote(index, want, want_journal)) result = SAVE_FULL;
+        else if (saveUser(0, 0, index) < 0) cacheForget(index), result = SAVE_FULL;
         data[0] = 1;  // (the target media, the console's own storage; then the size still needed: 0)
-    } else if (cmd == 34) {
-        put64(data, at >= 0 ? cache_made[at].size : 0x80000000ll);
-        put64(data + 8, at >= 0 ? cache_made[at].journal : 0x80000000ll);
+    } else if (cacheThere(index)) {
+        cacheSizes(index, data);
     } else {
-        if (at >= 0) cache_made[at].used = 0;
-        for (u32 k = 0; k < save_user_count; k++)  // (made again when it is next opened)
-            if (save_users[k].cache == index) save_users[k].ready = 0;
+        result = SAVE_NONE;
     }
-    saveGive();
-    if (create) {
-        saveUser(0, 0, index);  // (its folder made: it is there at the next start too)
-    } else if (cmd == 33) {
-        char p[0x230];
-        cachePath(p, index);
-        if (R_FAILED(savePathDo(4, p))) result = SAVE_NONE;
-    }
-    const u32 n = cmd == 33 ? 0 : sizeof data;
+    const u32 n = cmd == 33 || result ? 0 : sizeof data;
     if (domain) saveAnswerDomain(m, result, data, n, 0);
     else saveAnswerPlainData(m, result, data, n);
-    return *out = 0, 1;
+    *out = 0;
+    return 1;
 }
 
 /// A request the SDK sends, looked at for the saves. 1: answered here (*out is
@@ -985,6 +1085,7 @@ __attribute__((noinline)) static int savesTry(u8* m, u64 size, u32 h, int user_b
         *out = saveSession(m, size, user_buffer, at);
         return 1;
     }
+    if ((type == 5 || type == 7) && save_state == 1 && fsSession(h)) return fsControl(m, size, h, user_buffer, out);
     if (type != 4 && type != 6) return 0;
     HipcParsedRequest req = hipcParseRequest(m);
     u8* d = saveData(m, &req);
@@ -1000,7 +1101,7 @@ __attribute__((noinline)) static int savesTry(u8* m, u64 size, u32 h, int user_b
             return amSizesTry(m, h, d + 16, end, cmd, 0, 0, out) || cacheTry(m, size, h, user_buffer, d + 16, end, cmd, 0, out);
         if (!bare || d + 16 + 0x48 > end || d + 16 + 0x48 + 16 < end || !saveAsked(d + 16, &lo, &hi, &cache)) return 0;
         if (save_state != 1 && cache != SAVE_OF_USER) return 0;  // (the card not reached: as before, the title's saves only are kept from it)
-        save_fs = h, save_fs_object = 0;
+        fsSessionAdd(h);
         const int user = save_state == 1 ? saveUser(lo, hi, cache) : -1;
         const int slot = user < 0 ? -1 : saveSlot(SaveFs, (u8)user, 0);
         if (slot < 0) saveAnswerPlain(m, SAVE_NONE, 0);
@@ -1034,7 +1135,7 @@ __attribute__((noinline)) static int savesTry(u8* m, u64 size, u32 h, int user_b
     // (in a domain: no object brought, and the header's own count of what follows it: the request's 16 bytes and the 0x48)
     if (!bare || d[1] || (d[2] | d[3] << 8) != 0x58 || d + 32 + 0x48 > end || !saveAsked(d + 32, &lo, &hi, &cache)) return 0;
     if (save_state != 1 && cache != SAVE_OF_USER) return 0;  // (the card not reached: as before, the title's saves only are kept from it)
-    save_fs = h, save_fs_object = object;
+    fsSessionAdd(h);
     const int user = save_state == 1 ? saveUser(lo, hi, cache) : -1;
     const int slot = user < 0 ? -1 : saveSlot(SaveFs, (u8)user, 0);
     if (slot < 0) saveAnswerDomain(m, SAVE_NONE, 0, 0, 0);
@@ -1692,7 +1793,7 @@ __attribute__((visibility("hidden"))) void standinSvc(u64* r, u32 n) {
         }
         if (!STOOD_HANDLE(r[0])) aocSessionDrop((u32)r[0]), accSessionDrop((u32)r[0]), romSessionDrop((u32)r[0]);  // (a session of aoc:u closed: its number may be another's next)
         if ((u32)r[0] == am_handle) am_handle = am_object = 0;  // (and those the saves know)
-        if ((u32)r[0] == save_fs) save_fs = save_fs_object = 0;
+        if (!STOOD_HANDLE(r[0])) fsSessionDrop((u32)r[0]);
         r[0] = STOOD_HANDLE(r[0]) ? 0 : svcCloseHandle((Handle)r[0]);
         return;
     case 0x12:
