@@ -45,9 +45,12 @@ ends its program when it can't be opened, and the title usually lacks the permis
 So are its cache storages (kind 5, in `<dir>/cache/<index, four hex digits>`) and its temporary storage (kind 4, in
 `<dir>/temp`, emptied when the game first opens it): the system makes a program's by the control data of the title that runs,
 and a game that needs one ends when the title declares none. The game makes a cache storage through the applet manager
-(`IApplicationFunctions` 27) and asks `fsp-srv` how large it is (34): both are sent on first, and only a refusal of the file
-system's is answered over. How large the account save is, growing it and the most it may take (`IApplicationFunctions` 26, 25
-and 28) are answered too, as the applet manager would tell the title's: the card has no quota.
+(`IApplicationFunctions` 27), asks `fsp-srv` how large it is (34) and deletes it (33): these are answered here on a session
+the module knows; on another, only over a refusal of the file system's. Cache storage 0 is always there, as the system makes
+that one itself; another only once the game made it. How large the user's or the console's save is, growing it and the most it
+may take (`IApplicationFunctions` 26, 25, 28 and 35) are answered too: the applet manager would tell the title's, and the card
+has no quota. Not covered: the list of the cache storages (62) and the most a game may make (`IApplicationFunctions` 29), which
+are still the title's.
 
 The mark `NX2STANDIN-STO1` in the module's data tells a tool that it does what this paragraph says.
 
