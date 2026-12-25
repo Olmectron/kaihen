@@ -57,8 +57,16 @@ static char opened_path[0x301];
 static u32 closed_handles[16], closed_count;
 static u32 acc_requests, aoc_requests, fsp_requests;  // (what reached the real services)
 static u32 oe_ends;                     // (times appletOE was asked for the logo's end)
+static u32 oe_saves;                    // (and for something about the saves)
 static int fsp_denies_device;           // (the title lacks DeviceSaveData: a device save's open is refused for it)
 static int aoc_domain;                  // (the real aoc:u made a domain: its manager is object 7)
+static int sd_kept;                     // (what is asked of the card's file system is kept here, below)
+static struct {
+    u32 cmd;
+    char path[0x301];
+} sd_asked[16];
+static u32 sd_count, sd_folder_there;   // (how many; and what a folder made is answered: 0, or 0x402, there already)
+static u32 am_cache_says;               // what the applet manager says to a cache storage to be made
 
 /// An answer as the system's services make it: result, data, a copy handle and a move handle (or an object, in a domain).
 static void serve(u8* m, int domain, u32 result, const void* raw, u32 raw_size, u32 copy, u32 move, u32 object) {
@@ -127,6 +135,16 @@ static Result server(u8* m, u32 h) {
         serve(m, 0, 0, NULL, 0, 0, H_SD, 0);
         return 0;
     case H_SD: {
+        if (sd_kept) {
+            const HipcParsedRequest req = hipcParseRequest(m);
+            CHECK(req.meta.num_send_statics == 1 && !domain && sd_count < 16);
+            if (sd_count < 16) {
+                sd_asked[sd_count].cmd = cmd;
+                snprintf(sd_asked[sd_count++].path, 0x301, "%s", (const char*)hipcGetStaticAddress(&req.data.send_statics[0]));
+            }
+            serve(m, 0, cmd == 2 ? sd_folder_there : 0, NULL, 0, 0, cmd == 8 ? H_FILE : 0, 0);
+            return 0;
+        }
         CHECK(cmd == 8);
         const HipcParsedRequest req = hipcParseRequest(m);
         CHECK(req.meta.num_send_statics == 1);
@@ -180,6 +198,12 @@ static Result server(u8* m, u32 h) {
         serve(m, domain, 0x6666, NULL, 0, 0, 0, 0);
         return 0;
     case H_OE:  // (a domain: 3 its own object, 4 the application's proxy, 5 its IApplicationFunctions)
+        if (cmd >= 25 && cmd <= 28 && (object == 5 || !domain)) {  // (about saves: by the title's control data)
+            static const u8 title_says[16] = {0, 0, 0x10};
+            oe_saves++;
+            serve(m, domain, cmd == 27 ? am_cache_says : 0, title_says, sizeof title_says, 0, 0, 0);
+            return 0;
+        }
         CHECK(domain);
         if (object == 5 && cmd == 40) oe_ends++;
         if (object == 5 && cmd == 40) serve(m, 1, oe_ends > 1 ? 0x9999 : 0, "\1\0\0\0", 4, 0, 0, 0);
@@ -187,6 +211,10 @@ static Result server(u8* m, u32 h) {
         return 0;
     case H_FSP:
         fsp_requests++;
+        if (cmd == 34 && fsp_denies_device) {  // (the title declares no cache storage)
+            serve(m, domain, 0x7D402, NULL, 0, 0, 0, 0);
+            return 0;
+        }
         if (cmd == 51 && raw[8 + 0x20] == 3 && fsp_denies_device) {
             serve(m, domain, 0x87B20002, NULL, 0, 0, 0, 0);  // (2002-6400, as 23.0.1 gives it)
             return 0;
@@ -463,6 +491,141 @@ static void testThumbnail(void) {
     printf("the save's thumbnail\n");
 }
 
+/// The game's own saves on the card: its cache storages and its temporary storage, made and mounted, and how large its save is.
+static u32 openKind(u8* m, u32 object, u8 space, u8 kind, u16 index, u64 user, u32* result) {
+    u8 in[0x48];
+    memset(in, 0, sizeof in);
+    in[0] = space, in[8 + 0x20] = kind, in[8 + 0x22] = (u8)index, in[8 + 0x23] = (u8)(index >> 8);
+    memcpy(in + 16, &user, 8);
+    make(m, object, 51, in, sizeof in, NULL, 0, 0);
+    CHECK(send(m, H_FSP) == 0);
+    CmifResponse res;
+    *result = answered(m, object != 0, 0, &res);
+    if (*result) return 0;
+    return object ? res.objects[0] : res.move_handles ? res.move_handles[0] : 0;
+}
+static u32 askAm(u8* m, u32 object, u32 cmd, const void* raw, u32 size, u64* first, u64* second) {
+    make(m, object, cmd, raw, size, NULL, 0, 0);
+    CHECK(send(m, H_OE) == 0);
+    CmifResponse res;
+    const u32 rc = answered(m, object != 0, cmd == 25 ? 8 : 16, &res);
+    *first = rc ? 0 : rd64(res.data), *second = rc || cmd == 25 ? 0 : rd64((const u8*)res.data + 8);
+    return rc;
+}
+static void forget(void) {  // (as the module starts, with the saves on the card)
+    save_state = 1, save_user_count = 0, sd_count = 0, am_handle = am_object = 0, am_data = am_journal = 0;
+    memset(save_users, 0, sizeof save_users), memset(save_slots, 0, sizeof save_slots), memset(cache_made, 0, sizeof cache_made);
+}
+static void testStorages(void) {
+    static const char dir[] = "/nx2-flow/0100123000010000/lfs-save";
+    static const char temp[] = "/nx2-flow/0100123000010000/lfs-save/temp";
+    const int had = save_state;
+    u8* const buffers[2] = {tls_image, user_buffer};
+    u32 result;
+    memcpy((char*)standinSaves.dir, dir, sizeof dir);
+    CHECK(!memcmp((const char*)standinStorages, "NX2STANDIN-STO1", 16));
+    sd_kept = 1;
+    for (int b = 0; b < 2; b++)
+        for (u32 object = 0; object <= 5; object += 5) {
+            u8* m = buffers[b];
+            printf("cache and temporary storage, save sizes: %s, %s\n", object ? "a domain" : "no domain", b ? "the SDK's buffer" : "the thread's");
+            // the saves not on the card: all of it is the system's
+            save_state = 0;
+            CHECK(!openKind(m, object, 3, 4, 0, 0, &result) && result == 0x8888);
+            CHECK(!openKind(m, object, 1, 5, 0, 0, &result) && result == 0x8888);
+            // temporary storage: its folder made; there already, emptied; and only once
+            forget();
+            sd_folder_there = 0;
+            u32 at = openKind(m, object, 3, 4, 0, 0, &result);
+            CHECK(!result && (object ? SAVE_OBJECT(at) : SAVE_HANDLE(at)));
+            CHECK(sd_count == 1 && sd_asked[0].cmd == 2 && !strcmp(sd_asked[0].path, temp));
+            forget();
+            sd_folder_there = 0x402;
+            at = openKind(m, object, 3, 4, 0, 0, &result);
+            CHECK(!result && sd_count == 2 && sd_asked[0].cmd == 2 && sd_asked[1].cmd == 13 && !strcmp(sd_asked[1].path, temp));
+            openKind(m, object, 3, 4, 0, 0, &result);
+            CHECK(!result && sd_count == 2);
+            {  // a file of it opened
+                static const char name[0x301] = "/work/a.bin";
+                memset(m, 0, 0x100);
+                CmifRequest req = cmifMakeRequest(m, (CmifRequestFormat){.object_id = object ? at : 0, .request_id = 8, .data_size = 4, .num_in_pointers = 1,
+                                                                         .server_pointer_size = 0x800});
+                put32(req.data, 1);
+                cmifRequestInPointer(&req, name, sizeof name);
+                CHECK(send(m, object ? H_FSP : at) == 0 && sd_count == 3 && sd_asked[2].cmd == 8);
+                CHECK(!strncmp(sd_asked[2].path, temp, sizeof temp - 1) && !strcmp(sd_asked[2].path + sizeof temp - 1, name));
+            }
+            // (kind 4 anywhere but in its own space, with an index or a user: not the module's)
+            CHECK(!openKind(m, object, 1, 4, 0, 0, &result) && result == 0x8888);
+            CHECK(!openKind(m, object, 3, 4, 1, 0, &result) && result == 0x8888);
+            CHECK(!openKind(m, object, 3, 1, 0, 7, &result) && result == 0x8888);
+            // cache storages, by index, on either space; the user's own save beside them
+            forget();
+            openKind(m, object, 1, 5, 0, 0, &result);
+            CHECK(!result && sd_count == 2 && !strcmp(sd_asked[0].path, "/nx2-flow/0100123000010000/lfs-save/cache") &&
+                  !strcmp(sd_asked[1].path, "/nx2-flow/0100123000010000/lfs-save/cache/0000"));
+            openKind(m, object, 4, 5, 0x1a2, 0, &result);
+            CHECK(!result && sd_count == 4 && !strcmp(sd_asked[3].path, "/nx2-flow/0100123000010000/lfs-save/cache/01a2"));
+            openKind(m, object, 1, 1, 0, 7, &result);
+            CHECK(!result && sd_count == 5 && !strcmp(sd_asked[4].path, "/nx2-flow/0100123000010000/lfs-save/00000000000000000000000000000007"));
+            for (u32 k = 0; k < sd_count; k++) CHECK(sd_asked[k].cmd == 2);  // (nothing of these is ever emptied)
+            // a cache storage made (the bytes between its numbers aren't clear), and how large it is
+            const struct {
+                u16 index, pad[3];
+                s64 size, journal;
+            } make_it = {2, {0xEEEE, 0xEEEE, 0xEEEE}, 0x1234000, 0x56000};
+            u64 one, two, asked_size[2];
+            u32 before = oe_saves;
+            am_cache_says = 0;  // (the title has one: the system's answer)
+            CHECK(askAm(m, object, 27, &make_it, sizeof make_it, &one, &two) == 0 && one == 0x100000 && oe_saves == before + 1);
+            am_cache_says = 0x1015;  // (another service's refusal)
+            CHECK(askAm(m, object, 27, &make_it, sizeof make_it, &one, &two) == 0x1015);
+            am_cache_says = 0x2F6A02;  // (2002-6069: the title declares none)
+            CHECK(askAm(m, object, 27, &make_it, sizeof make_it, &one, &two) == 0 && (u32)one == 1 && two == 0);
+            CmifResponse res;
+            const struct {
+                u16 index, pad[3];
+            } which = {2, {0xEEEE, 0xEEEE, 0xEEEE}}, unknown = {3, {0, 0, 0}};
+            make(m, object, 34, &which, sizeof which, NULL, 0, 0);
+            CHECK(send(m, H_FSP) == 0 && answered(m, object != 0, 16, &res) == 0x8888);  // (not a refusal of the file system's: as it came)
+            fsp_denies_device = 1;
+            make(m, object, 34, &which, sizeof which, NULL, 0, 0);
+            CHECK(send(m, H_FSP) == 0 && answered(m, object != 0, 16, &res) == 0);
+            memcpy(asked_size, res.data, 16);
+            CHECK(asked_size[0] == 0x1234000 && asked_size[1] == 0x56000);
+            make(m, object, 34, &unknown, sizeof unknown, NULL, 0, 0);
+            CHECK(send(m, H_FSP) == 0 && answered(m, object != 0, 16, &res) == 0 && rd64(res.data) == 0x80000000ull);
+            fsp_denies_device = 0;
+            save_state = 0;
+            CHECK(askAm(m, object, 27, &make_it, sizeof make_it, &one, &two) == 0x2F6A02);
+            save_state = 1;
+            // how large the user's save is, may be, and is made
+            const struct {
+                u8 type, pad[7];
+                u64 user[2];
+            } mine = {1, {0xEE, 0xEE, 0xEE, 0, 0, 0, 0}, {0, 7}}, nobody = {1, {0}, {0, 0}}, device = {3, {0}, {0, 0}};
+            const struct {
+                u8 type, pad[7];
+                u64 user[2];
+                s64 size, journal;
+            } grow = {1, {0xEE}, {0, 7}, 0x90000000ll, 0x100000};
+            before = oe_saves;
+            CHECK(askAm(m, object, 28, NULL, 0, &one, &two) == 0 && one == 0x100000 && oe_saves == before + 1);  // (no request about it yet: the title's)
+            CHECK(askAm(m, object, 26, &mine, sizeof mine, &one, &two) == 0 && one == 0x40000000 && two == 0x40000000);
+            CHECK(askAm(m, object, 28, NULL, 0, &one, &two) == 0 && one == 0x100000000ull && two == 0x100000000ull);
+            CHECK(askAm(m, object, 25, &grow, sizeof grow, &one, &two) == 0 && one == 0);
+            CHECK(askAm(m, object, 26, &mine, sizeof mine, &one, &two) == 0 && one == 0x90000000 && two == 0x40000000);
+            CHECK(oe_saves == before + 1);
+            CHECK(askAm(m, object, 26, &nobody, sizeof nobody, &one, &two) == 0 && one == 0x100000);
+            CHECK(askAm(m, object, 26, &device, sizeof device, &one, &two) == 0 && one == 0x100000);
+            CHECK(askAm(m, object, 26, &grow, sizeof grow, &one, &two) == 0 && one == 0x100000);  // (more than it brings: another request)
+            CHECK(oe_saves == before + 4);
+        }
+    sd_kept = 0, sd_folder_there = 0, save_user_count = 0, save_state = had;
+    memset(save_users, 0, sizeof save_users), memset(save_slots, 0, sizeof save_slots);
+    standinSaves.dir[0] = 0;
+}
+
 static u32 usedStorages(void) {
     u32 n = 0;
     for (u32 k = 0; k < AOC_STORAGES; k++) n += aoc_storages[k].used;
@@ -676,6 +839,7 @@ int main(void) {
 
     testDevice();
     testThumbnail();
+    testStorages();
 
     testLogo(1, 0), testLogo(0, 0), testLogo(1, 1), testLogo(0, 1);
     testLogoBySdk();

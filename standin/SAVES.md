@@ -42,7 +42,16 @@ The stand-in module already sees every request the game's SDK sends (`standinSvc
 The game's save for the console (device save, kind 3, no user) is served the same way, in `<dir>/device`: a game that has one
 ends its program when it can't be opened, and the title usually lacks the permission for it.
 
-Other save kinds (cache, BCAT) and anything else go to `fsp-srv` as before.
+So are its cache storages (kind 5, in `<dir>/cache/<index, four hex digits>`) and its temporary storage (kind 4, in
+`<dir>/temp`, emptied when the game first opens it): the system makes a program's by the control data of the title that runs,
+and a game that needs one ends when the title declares none. The game makes a cache storage through the applet manager
+(`IApplicationFunctions` 27) and asks `fsp-srv` how large it is (34): both are sent on first, and only a refusal of the file
+system's is answered over. How large the account save is, growing it and the most it may take (`IApplicationFunctions` 26, 25
+and 28) are answered too, as the applet manager would tell the title's: the card has no quota.
+
+The mark `NX2STANDIN-STO1` in the module's data tells a tool that it does what this paragraph says.
+
+Other save kinds (BCAT) and anything else go to `fsp-srv` as before.
 
 ## What has to be checked on a console first
 
