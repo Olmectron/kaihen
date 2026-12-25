@@ -526,6 +526,7 @@ static u32 askFs(u8* m, u32 object, u32 cmd, u16 index, u64* first, u64* second)
 }
 static void forget(void) {  // (as the module starts, with the saves on the card)
     save_state = 1, save_user_count = 0, sd_count = 0, am_handle = am_object = 0;
+    cache_going = -1, cache_first_gone = 0;
     memset(fs_sessions, 0, sizeof fs_sessions);
     memset(am_data, 0, sizeof am_data), memset(am_journal, 0, sizeof am_journal);
     memset(save_users, 0, sizeof save_users), memset(save_slots, 0, sizeof save_slots), memset(cache_made, 0, sizeof cache_made);
@@ -653,6 +654,25 @@ static void testStorages(void) {
             CHECK(askFs(m, object, 33, 2, &one, &two) == 0x7D402 && fsp_requests == fsp);
             openKind(m, object, 1, 5, 2, 0, &result);  // (gone)
             CHECK(result == 0x7D402);
+            // the first, told to be there and never opened: deleted all the same, and then not there until it is opened or made
+            CHECK(askFs(m, object, 34, 0, &one, &two) == 0 && one == 0x80000000ull);
+            sd_count = 0;
+            CHECK(askFs(m, object, 33, 0, &one, &two) == 0 && sd_count == 1 && cardAsked(0, 4, SAVES "/cache/0000"));
+            CHECK(askFs(m, object, 34, 0, &one, &two) == 0x7D402 && askFs(m, object, 33, 0, &one, &two) == 0x7D402);
+            openKind(m, object, 1, 5, 0, 0, &result);
+            CHECK(!result);
+            memset(save_slots, 0, sizeof save_slots);
+            // with nothing seen of the applet manager's, one never made is opened (above), and isn't said to be there before that
+            am_handle = 0;
+            CHECK(askFs(m, object, 34, 9, &one, &two) == 0x7D402 && askFs(m, object, 33, 9, &one, &two) == 0x7D402);
+            sd_name_there = 0x3C02;  // (a card's own error is told as it is)
+            CHECK(askFs(m, object, 33, 9, &one, &two) == 0x3C02);
+            sd_name_there = 0x202;
+            // while its folder is being deleted a storage isn't there
+            cache_made[0].used = 1, cache_made[0].index = 6, cache_going = 6;
+            CHECK(askFs(m, object, 34, 6, &one, &two) == 0x7D402);
+            forget();
+            fsSessionAdd(H_FSP);
             // one at a time, made and deleted again and again: its place is given back
             am_handle = H_OE, am_object = object;
             for (u16 k = 1; k < 40; k++) {
