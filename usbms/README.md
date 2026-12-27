@@ -22,7 +22,8 @@ partition). It is only ever read: no write command is ever sent to it.
   the Switch 2 form of `usb:hs` (a domain session, a mass-storage interface
   filter, endpoints whose data buffer is bound once, completions in a
   report ring); `usbms.c` speaks SCSI over Bulk-Only Transport (INQUIRY,
-  TEST UNIT READY, REQUEST SENSE, READ CAPACITY(10), READ(10)) and mounts
+  TEST UNIT READY, REQUEST SENSE, READ CAPACITY(10), READ(10); READ
+  CAPACITY(16) and READ(16) for a drive over 2 TiB) and mounts
   the volume with FatFs R0.16 (ChaN, unchanged, `fatfs/`), read only.
 - HEN (`hen/source/usb_image.cpp`): when a title's image is `usb:...`, HEN
   mounts the drive, reads the image's header (and its file list when
