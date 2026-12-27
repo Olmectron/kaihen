@@ -40,6 +40,20 @@ partition). It is only ever read: no write command is ever sent to it.
   dead until the console restarts. A drive that fails or is unplugged is
   not mounted again until the console restarts.
 
+## NTFS (`usbms/ntfs.c`)
+
+A read-only NTFS reader over a block-read callback, for a caller that reads a
+drive with `usbms_read_blocks`. It finds the volume (whole disk, MBR or GPT),
+lists directories and reads files: the MFT with fixups, attribute lists,
+sparse files and the `$I30` indexes. Compressed and encrypted files are
+refused. It has no write path. N Launcher uses it to run games from an NTFS
+drive.
+
+`usbms/tests/run.sh` makes NTFS images with ntfs-3g in a container (FUSE) and
+runs `ntfs_test.c` on them with AddressSanitizer: whole disk, MBR and GPT,
+512 and 4096-byte blocks, a file of 406 runs, sparse and Unicode files, and
+400 randomly damaged MFTs.
+
 ## nx2-usb.nro (`usbms/tool`)
 
 Lists the title folders that have an `nx2.ini` (nx2-flow writes one when it
