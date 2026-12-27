@@ -7,11 +7,13 @@
  * endpoints whose data buffer is bound once and whose completions come
  * back in a report ring in transfer memory); usbms.c speaks SCSI over
  * Bulk-Only Transport (INQUIRY, TEST UNIT READY, REQUEST SENSE,
- * READ CAPACITY(10), READ(10) -- never a write command), finds the
+ * READ CAPACITY(10) and (16), READ(10) and (16) -- never a write command), finds the
  * partition (whole disk, MBR or GPT) and mounts FAT/exFAT with FatFs,
  * read-only.
  *
  * Every function takes one lock: callers may use it from several threads.
+ * The lock is an atomic word, and a read formats no text unless a log was
+ * given, so threads that libounce didn't make (a game's) may read as well.
  */
 #pragma once
 
@@ -32,10 +34,11 @@ typedef struct {
     u8 speed;               /* the profile's speed byte, as usb:hs reports it */
     u16 in_max_packet;      /* bulk IN wMaxPacketSize: 512 high speed, 1024 SuperSpeed */
     u32 block_size;         /* the drive's logical block size */
-    u32 block_count;        /* blocks (READ CAPACITY(10): at most 2 TiB usable) */
-    u32 partition_lba;      /* where the mounted volume starts */
+    u64 block_count;        /* blocks (READ CAPACITY(16) when there are 2^32 or more) */
+    u64 partition_lba;      /* where the mounted volume starts */
+    u8 read16;              /* 1: the drive is read with READ(16) (more than 2 TiB of 512-byte blocks) */
     u8 fs_type;             /* FatFs FS_FAT12/16/32/EXFAT, 0 when not mounted */
-    u32 urb_size, urbs;     /* the data phase of one READ(10): urbs x urb_size */
+    u32 urb_size, urbs;     /* the data phase of one read command: urbs x urb_size */
     char vendor[9], product[17];
     u64 bytes_read;         /* totals since attach */
     u64 commands;
@@ -46,15 +49,19 @@ typedef struct {
  * is not retried (one closed by usbms_close may be opened again). */
 int usbms_open(UsbmsOpenService open_service, UsbmsLog log, u32 wait_ms);
 
+/* Changes the log (NULL: none, as when reads come from threads that libounce
+ * didn't make: logging formats text through newlib). */
+void usbms_set_log(UsbmsLog log);
+
 /* Takes the drive's interface and sets its endpoints up with buffers for a
- * READ(10) of urbs URBs of urb_size bytes each (urb_size: 4, 8, 16, 32 or
+ * read command of urbs URBs of urb_size bytes each (urb_size: 4, 8, 16, 32 or
  * 64 KiB; urbs 1 to 4). 4 KiB x 4 is the form known to work on Switch 2;
  * larger ones are experiments. The buffers are bound once per attach:
  * choose the largest form this attach may use (usbms_set_transfer can then
  * only shrink it). Then INQUIRY, TEST UNIT READY and READ CAPACITY. */
 int usbms_attach(u32 urb_size, u32 urbs);
 
-/* Changes the READ(10) form within what usbms_attach bound. -1 when larger. */
+/* Changes the read command's form within what usbms_attach bound. -1 when larger. */
 int usbms_set_transfer(u32 urb_size, u32 urbs);
 
 /* Finds the partition and mounts it, read-only. */
@@ -69,7 +76,7 @@ const char* usbms_error(void);
 
 /* Reads blocks straight from the drive (for a speed test): count blocks at
  * lba into out. */
-int usbms_read_blocks(u32 lba, u32 count, void* out);
+int usbms_read_blocks(u64 lba, u32 count, void* out);
 
 /* A file on the mounted volume, read only. */
 typedef struct UsbmsFile UsbmsFile;

@@ -16,7 +16,7 @@
 /* A run of a file on the drive: bytes of it from start on, at block lba. */
 typedef struct {
     u64 start, bytes;
-    u32 lba;
+    u64 lba;
 } Extent;
 
 struct UsbmsFile {
@@ -27,16 +27,28 @@ struct UsbmsFile {
     u32 extents, at;    /* (at: the run the last read was in) */
 };
 
-static Mutex g_lock;
+/* The lock is an atomic word rather than libounce's Mutex, which needs the
+ * thread's libounce state: threads libounce didn't make (a game's) read too. */
+static u32 g_lock;
 static UsbmsInfo g_info;
 static char g_error[160];
 static u32 g_bound_data;    /* the IN data bytes bound at attach */
 static u32 g_tag = 1;
 static bool g_ready, g_mounted;
+static bool g_read16;       /* READ(16): a drive of more than 2^32 blocks */
 static FATFS g_fs;
 
+static void lock(void) {
+    while (__atomic_exchange_n(&g_lock, 1, __ATOMIC_ACQUIRE)) svcSleepThread(20000);
+}
+static void unlock(void) { __atomic_store_n(&g_lock, 0, __ATOMIC_RELEASE); }
+
+/* (no formatting: newlib's needs the thread's libounce state too. hs_logf
+ * formats only when a log was given.) */
 static void fail(const char* text) {
-    snprintf(g_error, sizeof(g_error), "%s", text);
+    size_t n = 0;
+    for (; text[n] && n + 1 < sizeof(g_error); n++) g_error[n] = text[n];
+    g_error[n] = 0;
     hs_logf("usbms: %s", text);
 }
 
@@ -100,7 +112,7 @@ static int request_sense(void) {
  * with some bytes unused costs far less than several small ones. Only at
  * the drive's very end, where there is nothing to read on into, the tail
  * goes a page at a time. */
-static int read_bytes(u32 lba, u32 skip, u32 take, u8* out) {
+static int read_bytes(u64 lba, u32 skip, u32 take, u8* out) {
     const u32 bs = g_info.block_size, urb = g_info.urb_size;
     const u32 most = urb * g_info.urbs;
     if (!bs || !most) return -1;
@@ -114,7 +126,7 @@ static int read_bytes(u32 lba, u32 skip, u32 take, u8* out) {
             bytes = (u32)((want + bs - 1) / bs * bs);
             if (bytes > HS_PAGE && bytes % urb) {
                 const u32 up = (bytes + urb - 1) / urb * urb;
-                if ((u64)lba + up / bs <= g_info.block_count) {
+                if (lba + up / bs <= g_info.block_count) {
                     bytes = up;
                 } else {
                     bytes = bytes / urb * urb;
@@ -122,19 +134,27 @@ static int read_bytes(u32 lba, u32 skip, u32 take, u8* out) {
                 }
             }
         }
-        if ((u64)lba + bytes / bs > g_info.block_count) {
+        if (lba + bytes / bs > g_info.block_count) {
             fail("a read past the drive's end");
             return -1;
         }
         const u32 n = bytes / bs;
         const u32 part = take < bytes - skip ? take : bytes - skip;
-        u8 cdb[10] = {0x28, 0};
-        wr32be(cdb + 2, lba);
-        cdb[7] = (u8)(n >> 8), cdb[8] = (u8)n;
-        int rc = command_part(cdb, 10, bytes, skip, part, out);
+        u8 cdb[16] = {0};
+        u8 cdb_len = 10;
+        if (g_read16) {
+            cdb[0] = 0x88, cdb_len = 16;
+            wr32be(cdb + 2, (u32)(lba >> 32)), wr32be(cdb + 6, (u32)lba);
+            wr32be(cdb + 10, n);
+        } else {
+            cdb[0] = 0x28;
+            wr32be(cdb + 2, (u32)lba);
+            cdb[7] = (u8)(n >> 8), cdb[8] = (u8)n;
+        }
+        int rc = command_part(cdb, cdb_len, bytes, skip, part, out);
         if (rc == 1) {   /* once more after the drive said why */
             request_sense();
-            rc = command_part(cdb, 10, bytes, skip, part, out);
+            rc = command_part(cdb, cdb_len, bytes, skip, part, out);
         }
         if (rc) {
             fail(rc < 0 ? "USB transfer failed" : "the drive refused a read");
@@ -147,7 +167,7 @@ static int read_bytes(u32 lba, u32 skip, u32 take, u8* out) {
 }
 
 /* count blocks at lba into out. */
-static int read_blocks(u32 lba, u32 count, u8* out) {
+static int read_blocks(u64 lba, u32 count, u8* out) {
     const u32 bs = g_info.block_size;
     while (count) {
         const u32 n = count < 0x100000 ? count : 0x100000;   /* (bytes in a u32) */
@@ -166,7 +186,7 @@ DRESULT disk_read(BYTE pdrv, BYTE* buff, LBA_t sector, UINT count) {
     if (pdrv || !g_ready) return RES_NOTRDY;
     const u64 lba = (u64)sector + g_info.partition_lba;
     if (lba + count > g_info.block_count) return RES_PARERR;
-    return read_blocks((u32)lba, count, buff) ? RES_ERROR : RES_OK;
+    return read_blocks(lba, count, buff) ? RES_ERROR : RES_OK;
 }
 
 DRESULT disk_write(BYTE pdrv, const BYTE* buff, LBA_t sector, UINT count) {
@@ -188,14 +208,18 @@ DRESULT disk_ioctl(BYTE pdrv, BYTE cmd, void* buff) {
 /* ---- API ---- */
 
 int usbms_open(UsbmsOpenService open_service, UsbmsLog log, u32 wait_ms) {
-    static bool made;
-    if (!made) mutexInit(&g_lock), made = true;
-    mutexLock(&g_lock);
+    lock();
     hs_set_log(log);
     const int rc = hs_open(open_service, wait_ms);
     if (rc) fail("usb:hs could not be opened");
-    mutexUnlock(&g_lock);
+    unlock();
     return rc;
+}
+
+void usbms_set_log(UsbmsLog log) {
+    lock();
+    hs_set_log(log);
+    unlock();
 }
 
 static bool form_ok(u32 urb_size, u32 urbs) {
@@ -206,10 +230,11 @@ static bool form_ok(u32 urb_size, u32 urbs) {
 
 int usbms_attach(u32 urb_size, u32 urbs) {
     if (!form_ok(urb_size, urbs)) return -1;
-    mutexLock(&g_lock);
+    lock();
     int result = -1;
     HsDrive d;
     memset(&g_info, 0, sizeof(g_info));
+    g_read16 = false;
     g_bound_data = urb_size * urbs;
     if (hs_attach(g_bound_data, &d)) {
         fail("no USB drive (or it could not be taken)");
@@ -247,27 +272,43 @@ int usbms_attach(u32 urb_size, u32 urbs) {
     }
     const u32 last = rd32be(capacity);
     g_info.block_size = rd32be(capacity + 4);
-    g_info.block_count = last == 0xffffffffu ? 0xffffffffu : last + 1;
+    g_info.block_count = (u64)last + 1;
+    if (last == 0xffffffffu) {
+        /* 2^32 blocks or more: READ CAPACITY(16) says how many, and READ(16) reaches them */
+        u8 big[32];
+        const u8 cdb_big[16] = {0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, sizeof(big), 0, 0};
+        const int rc = command(cdb_big, 16, sizeof(big), big);
+        if (rc == 0) {
+            g_info.block_count = ((u64)rd32be(big) << 32 | rd32be(big + 4)) + 1;
+            g_info.block_size = rd32be(big + 8);
+            g_info.read16 = 1;
+            g_read16 = true;
+        } else {
+            if (rc == 1) request_sense();
+            g_info.block_count = 0xffffffffu;
+            hs_logf("usbms: READ CAPACITY(16) failed: only the first 2^32 blocks can be read");
+        }
+    }
     if (g_info.block_size != 512 && g_info.block_size != 4096) {
         fail("unsupported block size");
         goto out;
     }
-    hs_logf("usbms: %.8s %.16s, %u blocks of %u, reads of %ux%u",
-            g_info.vendor, g_info.product, g_info.block_count, g_info.block_size,
-            urbs, urb_size);
+    hs_logf("usbms: %.8s %.16s, %llu blocks of %u, reads of %ux%u%s",
+            g_info.vendor, g_info.product, (unsigned long long)g_info.block_count, g_info.block_size,
+            urbs, urb_size, g_read16 ? ", READ(16)" : "");
     g_ready = true;
     result = 0;
 out:
     if (result) hs_detach();
-    mutexUnlock(&g_lock);
+    unlock();
     return result;
 }
 
 int usbms_set_transfer(u32 urb_size, u32 urbs) {
     if (!form_ok(urb_size, urbs) || urb_size * urbs > g_bound_data) return -1;
-    mutexLock(&g_lock);
+    lock();
     g_info.urb_size = urb_size, g_info.urbs = urbs;
-    mutexUnlock(&g_lock);
+    unlock();
     return 0;
 }
 
@@ -279,7 +320,7 @@ static bool is_boot_sector(const u8* b) {
 
 /* The volume's first block: the disk itself, the first FAT/exFAT partition
  * of an MBR, or the first partition of a GPT. */
-static int find_partition(u32* lba) {
+static int find_partition(u64* lba) {
     const u32 bs = g_info.block_size;
     u8* b = malloc(bs * 2 > 0x2000 ? bs * 2 : 0x2000);
     if (!b) return -1;
@@ -299,16 +340,14 @@ static int find_partition(u32* lba) {
             if (memcmp(b, "EFI PART", 8)) goto out;
             const u64 entries = rd64le(b + 72);
             const u32 count = rd32le(b + 80), size = rd32le(b + 84);
-            if (size < 128 || size > bs || entries > 0xffffffffu) goto out;
+            if (size < 128 || size > bs) goto out;
             for (u32 k = 0; k < count && k < 128; k++) {
                 const u64 at = entries * bs + (u64)k * size;
-                if (read_blocks((u32)(at / bs), 1, b)) goto out;
+                if (read_blocks(at / bs, 1, b)) goto out;
                 const u8* g = b + at % bs;
                 static const u8 zero[16];
                 if (!memcmp(g, zero, 16)) continue;
-                const u64 first = rd64le(g + 32);
-                if (first > 0xffffffffu) goto out;
-                *lba = (u32)first, rc = 0;
+                *lba = rd64le(g + 32), rc = 0;
                 goto out;
             }
             goto out;
@@ -325,9 +364,9 @@ out:
 }
 
 int usbms_mount(void) {
-    mutexLock(&g_lock);
+    lock();
     int result = -1;
-    u32 lba = 0;
+    u64 lba = 0;
     if (!g_ready) {
         fail("no drive attached");
     } else if (find_partition(&lba)) {
@@ -343,28 +382,28 @@ int usbms_mount(void) {
             g_info.fs_type = g_fs.fs_type;
             g_mounted = true;
             result = 0;
-            hs_logf("usbms: mounted at block %u, type %u", lba, g_fs.fs_type);
+            hs_logf("usbms: mounted at block %llu, type %u", (unsigned long long)lba, g_fs.fs_type);
         }
     }
-    mutexUnlock(&g_lock);
+    unlock();
     return result;
 }
 
 void usbms_close(void) {
-    mutexLock(&g_lock);
+    lock();
     if (g_mounted) f_unmount("");
     g_mounted = false, g_ready = false;
     hs_close();
-    mutexUnlock(&g_lock);
+    unlock();
 }
 
 const UsbmsInfo* usbms_info(void) { return &g_info; }
 const char* usbms_error(void) { return g_error; }
 
-int usbms_read_blocks(u32 lba, u32 count, void* out) {
-    mutexLock(&g_lock);
+int usbms_read_blocks(u64 lba, u32 count, void* out) {
+    lock();
     const int rc = g_ready ? read_blocks(lba, count, out) : -1;
-    mutexUnlock(&g_lock);
+    unlock();
     return rc;
 }
 
@@ -395,13 +434,13 @@ static void map_extents(UsbmsFile* f) {
     u64 start = 0;
     for (u32 k = 0; k < runs; k++) {
         const u64 clusters = table[2 * k], first = table[2 * k + 1];
-        const u64 lba = (u64)g_info.partition_lba + g_fs.database + (first - 2) * g_fs.csize;
+        const u64 lba = g_info.partition_lba + g_fs.database + (first - 2) * g_fs.csize;
         if (first < 2 || first + clusters > g_fs.n_fatent ||
             lba + clusters * g_fs.csize > g_info.block_count) {
             free(e);
             return;
         }
-        e[k].start = start, e[k].bytes = clusters * cluster, e[k].lba = (u32)lba;
+        e[k].start = start, e[k].bytes = clusters * cluster, e[k].lba = lba;
         start += e[k].bytes;
     }
     if (start < f->size) {
@@ -426,14 +465,14 @@ static int read_direct(UsbmsFile* f, u64 offset, u8* out, size_t size) {
         const u64 inside = offset - e->start, left = e->bytes - inside;
         u32 n = size < 0x40000000 ? (u32)size : 0x40000000;
         if (n > left) n = (u32)left;
-        if (read_bytes(e->lba + (u32)(inside / bs), (u32)(inside % bs), n, out)) return -1;
+        if (read_bytes(e->lba + inside / bs, (u32)(inside % bs), n, out)) return -1;
         out += n, offset += n, size -= n;
     }
     return 0;
 }
 
 UsbmsFile* usbms_file_open(const char* path, u64* size) {
-    mutexLock(&g_lock);
+    lock();
     UsbmsFile* f = NULL;
     if (!g_mounted) goto out;
     f = calloc(1, sizeof(*f));
@@ -467,13 +506,13 @@ UsbmsFile* usbms_file_open(const char* path, u64* size) {
     }
     map_extents(f);
 out:
-    mutexUnlock(&g_lock);
+    unlock();
     return f;
 }
 
 int usbms_file_read(UsbmsFile* f, u64 offset, void* out, size_t size) {
     if (!f || offset > f->size || size > f->size - offset) return -1;
-    mutexLock(&g_lock);
+    lock();
     int rc = -1;
     UINT got = 0;
     if (g_mounted && f->extent)
@@ -481,18 +520,18 @@ int usbms_file_read(UsbmsFile* f, u64 offset, void* out, size_t size) {
     else if (g_mounted && f_lseek(&f->fil, (FSIZE_t)offset) == FR_OK &&
              f_read(&f->fil, out, (UINT)size, &got) == FR_OK && got == size)
         rc = 0;
-    mutexUnlock(&g_lock);
+    unlock();
     return rc;
 }
 
 void usbms_file_close(UsbmsFile* f) {
     if (!f) return;
-    mutexLock(&g_lock);
+    lock();
     if (g_mounted) f_close(&f->fil);
     free(f->link_map);
     free(f->extent);
     free(f);
-    mutexUnlock(&g_lock);
+    unlock();
 }
 
 #define MAX_PARTS 64
@@ -510,18 +549,18 @@ UsbmsImage* usbms_image_open(const char* path, u64* size) {
     UsbmsImage* image = calloc(1, sizeof(*image));
     if (!image) return NULL;
     FILINFO info;
-    mutexLock(&g_lock);
+    lock();
     const bool folder = g_mounted && f_stat(path, &info) == FR_OK && (info.fattrib & AM_DIR);
-    mutexUnlock(&g_lock);
+    unlock();
     image->in_parts = folder;
     for (u32 k = 0; k < (folder ? MAX_PARTS : 1); k++) {
         char part[300];
         if (folder) snprintf(part, sizeof(part), "%s/%02u", path, k);
         else snprintf(part, sizeof(part), "%s", path);
         if (folder) {   /* the parts end at the first name that is not there */
-            mutexLock(&g_lock);
+            lock();
             const bool there = f_stat(part, &info) == FR_OK && !(info.fattrib & AM_DIR);
-            mutexUnlock(&g_lock);
+            unlock();
             if (!there) break;
         }
         u64 n = 0;
@@ -574,7 +613,7 @@ u32 usbms_image_parts(const UsbmsImage* image) {
 int usbms_list(const char* path,
                void (*each)(const char* name, int is_dir, u64 size, void* context),
                void* context) {
-    mutexLock(&g_lock);
+    lock();
     int count = -1;
     DIR dir;
     if (g_mounted && f_opendir(&dir, path) == FR_OK) {
@@ -586,6 +625,6 @@ int usbms_list(const char* path,
         }
         f_closedir(&dir);
     }
-    mutexUnlock(&g_lock);
+    unlock();
     return count;
 }

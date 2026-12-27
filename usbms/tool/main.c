@@ -351,8 +351,8 @@ static double measure(u64 bytes) {
     const u32 chunk = 0x40000;
     u8* buf = aligned_alloc(0x1000, chunk);
     if (!buf) return -1;
-    const u32 blocks = usbms_info()->block_count;
-    u32 lba = usbms_info()->partition_lba + 2048;
+    const u64 blocks = usbms_info()->block_count;
+    u64 lba = usbms_info()->partition_lba + 2048;
     const u64 start = armGetSystemTick();
     u64 done = 0;
     while (done < bytes) {
