@@ -12,6 +12,8 @@
  * read-only.
  *
  * Every function takes one lock: callers may use it from several threads.
+ * The lock is an atomic word, and a read formats no text unless a log was
+ * given, so threads that libounce didn't make (a game's) may read as well.
  */
 #pragma once
 
@@ -46,6 +48,10 @@ typedef struct {
  * -1. log may be NULL. One usb:hs session per process: a failed open
  * is not retried (one closed by usbms_close may be opened again). */
 int usbms_open(UsbmsOpenService open_service, UsbmsLog log, u32 wait_ms);
+
+/* Changes the log (NULL: none, as when reads come from threads that libounce
+ * didn't make: logging formats text through newlib). */
+void usbms_set_log(UsbmsLog log);
 
 /* Takes the drive's interface and sets its endpoints up with buffers for a
  * read command of urbs URBs of urb_size bytes each (urb_size: 4, 8, 16, 32 or

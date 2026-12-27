@@ -27,7 +27,9 @@ struct UsbmsFile {
     u32 extents, at;    /* (at: the run the last read was in) */
 };
 
-static Mutex g_lock;
+/* The lock is an atomic word rather than libounce's Mutex, which needs the
+ * thread's libounce state: threads libounce didn't make (a game's) read too. */
+static u32 g_lock;
 static UsbmsInfo g_info;
 static char g_error[160];
 static u32 g_bound_data;    /* the IN data bytes bound at attach */
@@ -36,8 +38,17 @@ static bool g_ready, g_mounted;
 static bool g_read16;       /* READ(16): a drive of more than 2^32 blocks */
 static FATFS g_fs;
 
+static void lock(void) {
+    while (__atomic_exchange_n(&g_lock, 1, __ATOMIC_ACQUIRE)) svcSleepThread(20000);
+}
+static void unlock(void) { __atomic_store_n(&g_lock, 0, __ATOMIC_RELEASE); }
+
+/* (no formatting: newlib's needs the thread's libounce state too. hs_logf
+ * formats only when a log was given.) */
 static void fail(const char* text) {
-    snprintf(g_error, sizeof(g_error), "%s", text);
+    size_t n = 0;
+    for (; text[n] && n + 1 < sizeof(g_error); n++) g_error[n] = text[n];
+    g_error[n] = 0;
     hs_logf("usbms: %s", text);
 }
 
@@ -197,14 +208,18 @@ DRESULT disk_ioctl(BYTE pdrv, BYTE cmd, void* buff) {
 /* ---- API ---- */
 
 int usbms_open(UsbmsOpenService open_service, UsbmsLog log, u32 wait_ms) {
-    static bool made;
-    if (!made) mutexInit(&g_lock), made = true;
-    mutexLock(&g_lock);
+    lock();
     hs_set_log(log);
     const int rc = hs_open(open_service, wait_ms);
     if (rc) fail("usb:hs could not be opened");
-    mutexUnlock(&g_lock);
+    unlock();
     return rc;
+}
+
+void usbms_set_log(UsbmsLog log) {
+    lock();
+    hs_set_log(log);
+    unlock();
 }
 
 static bool form_ok(u32 urb_size, u32 urbs) {
@@ -215,7 +230,7 @@ static bool form_ok(u32 urb_size, u32 urbs) {
 
 int usbms_attach(u32 urb_size, u32 urbs) {
     if (!form_ok(urb_size, urbs)) return -1;
-    mutexLock(&g_lock);
+    lock();
     int result = -1;
     HsDrive d;
     memset(&g_info, 0, sizeof(g_info));
@@ -285,15 +300,15 @@ int usbms_attach(u32 urb_size, u32 urbs) {
     result = 0;
 out:
     if (result) hs_detach();
-    mutexUnlock(&g_lock);
+    unlock();
     return result;
 }
 
 int usbms_set_transfer(u32 urb_size, u32 urbs) {
     if (!form_ok(urb_size, urbs) || urb_size * urbs > g_bound_data) return -1;
-    mutexLock(&g_lock);
+    lock();
     g_info.urb_size = urb_size, g_info.urbs = urbs;
-    mutexUnlock(&g_lock);
+    unlock();
     return 0;
 }
 
@@ -349,7 +364,7 @@ out:
 }
 
 int usbms_mount(void) {
-    mutexLock(&g_lock);
+    lock();
     int result = -1;
     u64 lba = 0;
     if (!g_ready) {
@@ -370,25 +385,25 @@ int usbms_mount(void) {
             hs_logf("usbms: mounted at block %llu, type %u", (unsigned long long)lba, g_fs.fs_type);
         }
     }
-    mutexUnlock(&g_lock);
+    unlock();
     return result;
 }
 
 void usbms_close(void) {
-    mutexLock(&g_lock);
+    lock();
     if (g_mounted) f_unmount("");
     g_mounted = false, g_ready = false;
     hs_close();
-    mutexUnlock(&g_lock);
+    unlock();
 }
 
 const UsbmsInfo* usbms_info(void) { return &g_info; }
 const char* usbms_error(void) { return g_error; }
 
 int usbms_read_blocks(u64 lba, u32 count, void* out) {
-    mutexLock(&g_lock);
+    lock();
     const int rc = g_ready ? read_blocks(lba, count, out) : -1;
-    mutexUnlock(&g_lock);
+    unlock();
     return rc;
 }
 
@@ -457,7 +472,7 @@ static int read_direct(UsbmsFile* f, u64 offset, u8* out, size_t size) {
 }
 
 UsbmsFile* usbms_file_open(const char* path, u64* size) {
-    mutexLock(&g_lock);
+    lock();
     UsbmsFile* f = NULL;
     if (!g_mounted) goto out;
     f = calloc(1, sizeof(*f));
@@ -491,13 +506,13 @@ UsbmsFile* usbms_file_open(const char* path, u64* size) {
     }
     map_extents(f);
 out:
-    mutexUnlock(&g_lock);
+    unlock();
     return f;
 }
 
 int usbms_file_read(UsbmsFile* f, u64 offset, void* out, size_t size) {
     if (!f || offset > f->size || size > f->size - offset) return -1;
-    mutexLock(&g_lock);
+    lock();
     int rc = -1;
     UINT got = 0;
     if (g_mounted && f->extent)
@@ -505,18 +520,18 @@ int usbms_file_read(UsbmsFile* f, u64 offset, void* out, size_t size) {
     else if (g_mounted && f_lseek(&f->fil, (FSIZE_t)offset) == FR_OK &&
              f_read(&f->fil, out, (UINT)size, &got) == FR_OK && got == size)
         rc = 0;
-    mutexUnlock(&g_lock);
+    unlock();
     return rc;
 }
 
 void usbms_file_close(UsbmsFile* f) {
     if (!f) return;
-    mutexLock(&g_lock);
+    lock();
     if (g_mounted) f_close(&f->fil);
     free(f->link_map);
     free(f->extent);
     free(f);
-    mutexUnlock(&g_lock);
+    unlock();
 }
 
 #define MAX_PARTS 64
@@ -534,18 +549,18 @@ UsbmsImage* usbms_image_open(const char* path, u64* size) {
     UsbmsImage* image = calloc(1, sizeof(*image));
     if (!image) return NULL;
     FILINFO info;
-    mutexLock(&g_lock);
+    lock();
     const bool folder = g_mounted && f_stat(path, &info) == FR_OK && (info.fattrib & AM_DIR);
-    mutexUnlock(&g_lock);
+    unlock();
     image->in_parts = folder;
     for (u32 k = 0; k < (folder ? MAX_PARTS : 1); k++) {
         char part[300];
         if (folder) snprintf(part, sizeof(part), "%s/%02u", path, k);
         else snprintf(part, sizeof(part), "%s", path);
         if (folder) {   /* the parts end at the first name that is not there */
-            mutexLock(&g_lock);
+            lock();
             const bool there = f_stat(part, &info) == FR_OK && !(info.fattrib & AM_DIR);
-            mutexUnlock(&g_lock);
+            unlock();
             if (!there) break;
         }
         u64 n = 0;
@@ -598,7 +613,7 @@ u32 usbms_image_parts(const UsbmsImage* image) {
 int usbms_list(const char* path,
                void (*each)(const char* name, int is_dir, u64 size, void* context),
                void* context) {
-    mutexLock(&g_lock);
+    lock();
     int count = -1;
     DIR dir;
     if (g_mounted && f_opendir(&dir, path) == FR_OK) {
@@ -610,6 +625,6 @@ int usbms_list(const char* path,
         }
         f_closedir(&dir);
     }
-    mutexUnlock(&g_lock);
+    unlock();
     return count;
 }
