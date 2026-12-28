@@ -40,6 +40,15 @@ logo's end: in a Switch 2 game through its own applet session, a second after it
 the console's compatibility modules keep, through the SDK's `nn::oe::FinishStartupLogo`, six seconds after the start. A game that
 does it by itself is not disturbed.
 
+## The game's language
+
+The system tells a game the console's language, or the nearest one of those in the control data of the title it started. In
+another title's place those are that title's: a game with British English alone was told American English, looked for files it
+doesn't have, and ended. The installing tool writes the game's own languages (the `SupportedLanguageFlag` of its `control.nacp`)
+after the 16 bytes `NX2STANDIN-LAN1\0`: a `u32` with them, a `u32` reserved, and eight bytes for a language's code to be told in
+place of the console's (zeros: the console's). The answer to `GetDesiredLanguage` is then changed when it is one the game doesn't
+have (`source/gamelang.h`). A Switch game's is not seen by the module, and stays.
+
 ## The game's service list
 
 An SDK often asks for the fuller form of a service first (`nifm:a`) and

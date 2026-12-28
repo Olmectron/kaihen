@@ -379,6 +379,49 @@ static void logoNoteService(const char* name, const u8* m) {
     if (special >> 5 & 15) logo_session = rd32(m + 12 + ((special & 1) ? 8 : 0) + 4 * (special >> 1 & 15));
 }
 
+// ---- the game's language ---------------------------------------------------
+// The SDK's nn::oe::GetDesiredLanguage is appletOE's (IApplicationFunctions
+// 21). The system answers it by the languages in the control data of the title
+// it started: the console's own when it is one of them, or the nearest that is.
+// A game run in another title's place is answered by THAT title's: one with
+// British English alone was told "en-US", looked for the files of a language it
+// was never made with, and ended (nx2-flow issue 159).
+// So the answer is changed here, as it comes back, when it is a language the
+// game doesn't have: the nearest it has in its place (gamelang.h). The tool
+// writes the game's languages, and one to be told instead of the console's when
+// the user chose one. Nothing of it written: every answer goes as it came. A
+// Switch game's applet session isn't seen here (above): its answer stays.
+#include "gamelang.h"
+__attribute__((used, visibility("hidden"))) volatile struct {
+    char magic[16];
+    u32 supported;  // the game's SupportedLanguageFlag (its control.nacp, 0x302C); 0: not known
+    u32 reserved;
+    char asked[8];  // the language to be told, "en-GB"; "": the console's
+} standinLanguage = {"NX2STANDIN-LAN1", 0, 0, {0}};
+
+/// Whether a request is the game's question.
+static int languageAsked(const u8* m, u32 h) {
+    if (!logo_functions || h != logo_session || (!standinLanguage.supported && !standinLanguage.asked[0])) return 0;
+    const u32 type = rd32(m) & 0xFFFF;
+    if (type != 4 && type != 6) return 0;
+    const u8* q = payload(m, "SFCI");
+    return q && q + 12 <= m + 0x100 && rd32(q + 8) == 21 && q - m >= 16 && (q - m) % 16 == 0 && q[-16] == 1 && rd32(q - 12) == logo_functions;
+}
+/// Its answer, a language's code in eight bytes: the game's own language put in place of one it doesn't have.
+static void languageAnswered(u8* m) {
+    u8* a = (u8*)payload(m, "SFCO");
+    if (!a || a + 24 > m + 0x100 || rd32(a + 8)) return;
+    char code[9] = {0};
+    for (u32 k = 0; k < 8; k++) code[k] = standinLanguage.asked[0] ? standinLanguage.asked[k] : (char)a[16 + k];
+    const char* near = nx2_language_for(standinLanguage.supported, code);
+    const char* told = near ? near : code;
+    int ended = 0;
+    for (u32 k = 0; k < 8; k++) {
+        if (!told[k]) ended = 1;
+        a[16 + k] = ended ? 0 : (u8)told[k];
+    }
+}
+
 /// A request sent to the kernel. When it asked SM for a service (in either
 /// form) and SM refused it, the answer is made over into a session of the
 /// module's, if the service is one to stand in for.
@@ -400,8 +443,10 @@ static u32 sendReal(u8* m, u64 size, u32 h, int user_buffer) {
         saveAnswerDomain(m, 0, nothing, 4, 0);
         return 0;
     }
+    const int language = languageAsked(m, h);
     const u32 rc = user_buffer ? svcSendSyncRequestWithUserBuffer(m, size, h) : svcSendSyncRequest(h);
     if (!rc && logo) logoAnswered(m, logo);
+    if (!rc && language) languageAnswered(m);
     if (!logo_done && logo_functions) logoEnd();
     else if (!logo_done && !logo_session && logo_start && nnOeFinishStartupLogo && nnAmGetApplicationFunctions) logoEndBySdk();
     if (rc || !asks) return rc;

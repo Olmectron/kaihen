@@ -57,6 +57,8 @@ static char opened_path[0x301];
 static u32 closed_handles[16], closed_count;
 static u32 acc_requests, aoc_requests, fsp_requests;  // (what reached the real services)
 static u32 oe_ends;                     // (times appletOE was asked for the logo's end)
+static char oe_language[8] = "en-US";   // (the language appletOE says, and its result)
+static u32 oe_language_says;
 static u32 oe_saves;                    // (and for something about the saves)
 static int fsp_denies_device;           // (the title lacks DeviceSaveData: a device save's open is refused for it)
 static int aoc_domain;                  // (the real aoc:u made a domain: its manager is object 7)
@@ -209,6 +211,10 @@ static Result server(u8* m, u32 h) {
             return 0;
         }
         CHECK(domain);
+        if (object == 5 && cmd == 21) {  // (GetDesiredLanguage: by the title's control data)
+            serve(m, 1, oe_language_says, oe_language, 8, 0, 0, 0);
+            return 0;
+        }
         if (object == 5 && cmd == 40) oe_ends++;
         if (object == 5 && cmd == 40) serve(m, 1, oe_ends > 1 ? 0x9999 : 0, "\1\0\0\0", 4, 0, 0, 0);
         else serve(m, 1, 0, NULL, 0, 0, 0, object == 3 && cmd == 0 ? 4 : object == 4 && cmd == 20 ? 5 : object == 4 ? 6 : 0);
@@ -809,6 +815,54 @@ static void testLogoBySdk(void) {
     logo_start = 0;
 }
 
+/// The language the game is told: `had` its languages, `asked` one chosen by the user, `says` the system's answer.
+static void askLanguage(u32 had, const char* asked, const char* says, u32 object, const char* told) {
+    for (int buffer = 0; buffer < 2; buffer++) {
+        u8* m = buffer ? user_buffer : tls_image;
+        standinLanguage.supported = had;
+        for (u32 k = 0; k < 8; k++) standinLanguage.asked[k] = k < strlen(asked) ? asked[k] : 0;
+        memset(oe_language, 0, 8), memcpy(oe_language, says, strlen(says));
+        make(m, object, 21, NULL, 0, NULL, 0, 0);
+        CmifResponse res;
+        CHECK(send(m, H_OE) == 0 && answered(m, 1, 8, &res) == oe_language_says);
+        if (oe_language_says) continue;
+        char want[8] = {0};
+        memcpy(want, told, strlen(told));
+        if (memcmp(res.data, want, 8)) printf("FAIL: languages %x, \"%s\" chosen, the system says %s: told %.8s, not %s\n", had, asked, says, (char*)res.data, told), failures++;
+    }
+}
+static void testLanguage(void) {
+    printf("the game's language\n");
+    enum { US = 1, GB = 2, JA = 4, FR = 8, ES419 = 32, ES = 64 };
+    logo_session = H_OE, logo_functions = 5, logo_done = 1;
+    askLanguage(GB, "", "en-US", 5, "en-GB");             // (the report's: British English alone)
+    askLanguage(GB | JA, "", "en-US", 5, "en-GB");
+    askLanguage(US | GB, "", "en-US", 5, "en-US");        // (it has it: as it came)
+    askLanguage(ES, "", "es-419", 5, "es");
+    askLanguage(JA, "", "es-419", 5, "ja");
+    askLanguage(0, "", "en-US", 5, "en-US");              // (not known: as it came)
+    askLanguage(GB, "", "xx-YY", 5, "xx-YY");             // (a language not known here)
+    askLanguage(0, "zh-Hant", "en-US", 5, "zh-Hant");     // (the game's own option: as it is)
+    askLanguage(ES419, "es", "en-US", 5, "es-419");       // (Settings': the nearest)
+    askLanguage(GB, "", "en-US", 5, "en-GB");
+    oe_language_says = 0x2222;                            // (refused: as it came)
+    askLanguage(GB, "", "en-US", 5, "");
+    oe_language_says = 0;
+    // another object's command 21, and the game's before its functions are known: not looked at
+    u8* m = tls_image;
+    make(m, 4, 21, NULL, 0, NULL, 0, 0);
+    CHECK(!languageAsked(m, H_OE) && !languageAsked(m, H_FSP));
+    make(m, 5, 21, NULL, 0, NULL, 0, 0);
+    CHECK(languageAsked(m, H_OE) && !languageAsked(m, H_FSP));
+    make(m, 5, 22, NULL, 0, NULL, 0, 0);
+    CHECK(!languageAsked(m, H_OE));
+    make(m, 5, 21, NULL, 0, NULL, 0, 0);
+    logo_functions = 0;
+    CHECK(!languageAsked(m, H_OE));
+    logo_session = 0, logo_done = 0;
+    standinLanguage.supported = 0, standinLanguage.asked[0] = 0;
+}
+
 // ---- the prepared game's RomFS (romfs.inc): its AES and its LZ4, as the module runs them ------------
 static void rom_test(void) {
     // FIPS-197's example (appendix C.1): AES-128
@@ -957,6 +1011,7 @@ int main(void) {
 
     testDevice();
     testThumbnail();
+    testLanguage();
     testStorages();
 
     testLogo(1, 0), testLogo(0, 0), testLogo(1, 1), testLogo(0, 1);
