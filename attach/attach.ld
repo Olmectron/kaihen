@@ -56,7 +56,11 @@ SECTIONS
     HIDDEN(__eh_frame_hdr_end__ = .);
   } :rodata
   .eh_frame : { KEEP (*(.eh_frame)) } :rodata
-  .note.gnu.build-id : { *(.note.gnu.build-id) } :rodata
+  .note.gnu.build-id : {
+    HIDDEN(__note_build_id_start__ = .);
+    *(.note.gnu.build-id)
+    HIDDEN(__note_build_id_end__ = .);
+  } :rodata
 
   . = ALIGN(0x1000);
   .data : { *(.data .data.*) } :data
