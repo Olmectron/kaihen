@@ -135,6 +135,13 @@ mailbox in `ResidentRoot`. Storages opened afterwards are bound to that view
 (`storage_bindings`, `romfs_mount_bindings`, `codefs_bindings`) and keep it
 until their final release.
 
+Every RomFS open in the system reaches the open hook, so it first asks
+whether any published view can serve the owning program at all
+(`hasMountForProgram`, the rule `bindStorage` binds by). An open for a
+program with no view of its own, such as a library applet, the HOME menu or
+another title, returns there, before the hook calls anything of FS's back
+from inside FS's own open continuation.
+
 ## RomFS views
 
 For each launch whose folder has RomFS files, loose in `romfs/` or in

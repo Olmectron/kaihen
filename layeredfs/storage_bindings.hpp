@@ -39,6 +39,14 @@ std::uint64_t baseApplicationId(std::uint64_t program_id);
 // 04 for Switch 2 games and Switch 2 Editions, and with 01 for Switch 1
 // games. Zero for a program that is not a game (isApplicationProgramId).
 std::uint64_t contentsFolderId(std::uint64_t program_id);
+// Whether any view in a published context could serve program_id: its own
+// ID, or the base application ID that a Switch 2 Edition's RomFS opens
+// report. bindStorage binds by the same rule, so an open this rejects could
+// never have bound. The open hook asks this before it calls FS's own GetSize
+// back from inside FS's open continuation, so an open for a program with no
+// view of its own costs no more than it does with no view published at all.
+bool hasMountForProgram(const MountedView* mounts, std::size_t mount_count,
+                        std::uint64_t program_id);
 bool bindStorage(StorageBindingTable* table, void* storage,
                  std::uint64_t program_id, const MountedView* mount);
 const MountedView* lookupStorage(StorageBindingTable* table, void* storage);
