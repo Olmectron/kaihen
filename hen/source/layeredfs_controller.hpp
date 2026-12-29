@@ -75,6 +75,8 @@ class LayeredFsController {
     /// True when LayeredFS is Ready and its FS handoff broker hook is live
     /// for multi-core plugins.
     bool handoffReady() const;
+    bool servesCode() const { return status_.phase == HenLayeredFsPhase_Ready; }
+    bool creportSetting() const { return module_settings_.creport != 0; }
     /// True when a HEN reload may take LayeredFS out of FS.
     bool canRemove() const { return canPause() && settled(); }
     /// Withdraws the last game's view, for a HEN reload. An application that

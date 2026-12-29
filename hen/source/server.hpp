@@ -204,6 +204,9 @@ class HenServer {
     void findReloadPlugins();
     Result listReloadPlugins();
     void stepReloadPlugins();
+    struct QueuedPlugin;
+    u32 dropEndedPlugins(QueuedPlugin* out_names);
+    void restartPlugins();
 
     // The plugins that start at boot, when the bootstrap left them to HEN
     // (TakeBootPlugins). The reload's list and steps start them; their
@@ -292,6 +295,8 @@ class HenServer {
     u32 reload_plugin_next_ = 0;
     u32 reload_plugin_attempts_ = 0;
     bool reload_plugin_starting_ = false;
+    /// reload_plugins_ holds the plugins that a failed reload stopped.
+    bool restarting_plugins_ = false;
     /// The bootstrap left the boot plugins to HEN; they are listed once startup
     /// is over, and reload_plugins_ then holds them (boot_plugins_listed_).
     bool boot_plugins_taken_ = false;

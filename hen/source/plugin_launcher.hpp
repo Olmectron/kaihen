@@ -55,6 +55,9 @@ class PluginLauncher {
         Handle old_control;
         /// True when LayeredFS's FS handoff broker hook is installed.
         bool handoff_ready;
+        /// True when LayeredFS is Ready.
+        bool serves_creport;
+        bool creport_setting;
     };
 
     struct Outcome {
@@ -142,6 +145,7 @@ class PluginLauncher {
     Result openProcessManager();
     Result checkExecutable(const char* path);
     Result preparePackage();
+    bool replacesCreport();
     Result writePackage(u64 target_program, SignedPolicy& target_policy);
     Result stopOldProcess();
     Result waitForExit(bool* out_refused);
@@ -151,7 +155,7 @@ class PluginLauncher {
     Result startNewProcess();
     Result startNewProcessOn(bool multicore, bool* out_retry);
     Result startProcess(u64 process);
-    Result launchProcess(u64 program_id, u64* out_process);
+    Result launchProcess(u64 program_id, bool signal_crash, u64* out_process);
     Result parkAndLaunch(GameMemory& memory, GameMount& mount, LaunchCall& call,
                          bool* out_launched);
     Result exchangeCodeMount(GameGate& gate, GameMount& mount, const LaunchCall& call);

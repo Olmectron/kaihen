@@ -1183,6 +1183,8 @@ void HenServer::beginPluginAction() {
     request.action = static_cast<HenPluginAction>(action_.action);
     request.old_control = INVALID_HANDLE;
     request.handoff_ready = layeredfs_.handoffReady();
+    request.serves_creport = layeredfs_.servesCode();
+    request.creport_setting = layeredfs_.creportSetting();
     if (PluginProcess* process = findPluginProcess(action_.name)) {
         request.old_process = process->process_id;
         request.old_closing = process->closing;
@@ -1357,6 +1359,9 @@ void HenServer::stepReload() {
             reload_status_.phase = HenReloadPhase_Failed;
             closeReloadClient();
             writeReloadFile();
+            if (reloader_.stoppedPlugins()) {
+                restartPlugins();
+            }
         }
         return;
     }
@@ -1393,6 +1398,8 @@ Result HenServer::beginReload() {
     request.client_session = reload_client_session_;
     // Closing this session withdraws a waiting reload, so it is open here.
     request.client_process_handle = homebrew_processes_[reload_client_index_];
+    // restartPlugins() starts every listed plugin that is not running.
+    dropEndedPlugins(nullptr);
     static_assert(MaxPluginProcesses == ounce::MaxStatusPlugins);
     static_assert(sizeof(request.plugins) / sizeof(request.plugins[0]) == MaxPluginProcesses);
     for (u32 index = 0; index < process_count_; index++) {
@@ -1650,15 +1657,51 @@ Result HenServer::listReloadPlugins() {
     return rc == PathNotFound ? 0 : rc;
 }
 
+/// Removes the plugins whose process has ended from HEN's lists. out_names
+/// gets the ones that no action asked to exit.
+u32 HenServer::dropEndedPlugins(QueuedPlugin* out_names) {
+    u32 count = 0;
+    for (u32 index = 0; index < process_count_;) {
+        const PluginProcess& process = processes_[index];
+        if (!process.process_id || launcher_.processExists(process.process_id)) {
+            index++;
+            continue;
+        }
+        const HenPluginName name = process.name;
+        if (out_names && !process.closing) {
+            out_names[count++].name = name;
+        }
+        for (u32 listed = 0; listed < plugin_count_; listed++) {
+            if (ounce::samePluginName(plugins_[listed].name.name, name.name)) {
+                removePlugin(listed);
+                break;
+            }
+        }
+        removePluginProcess(name);
+    }
+    return count;
+}
+
+/// Starts the plugins that a failed reload stopped.
+void HenServer::restartPlugins() {
+    reload_plugins_ = new (std::nothrow) QueuedPlugin[MaxPluginProcesses];
+    reload_plugin_count_ = dropEndedPlugins(reload_plugins_);
+    reload_plugin_next_ = 0;
+    reload_plugin_attempts_ = 0;
+    reload_plugin_starting_ = false;
+    restarting_plugins_ = reload_plugins_ != nullptr;
+}
+
 /// Starts the listed plugins one after the other, once LayeredFS is
 /// installed, and then writes the report: hen-reload.txt after a reload,
-/// plugin-status.txt at boot (boot_plugins_listed_).
+/// plugin-status.txt at boot (boot_plugins_listed_). restartPlugins()
+/// writes no report.
 void HenServer::stepReloadPlugins() {
     if (!reload_plugins_ || launcher_.busy() ||
         action_status_.phase == HenPluginActionPhase_Waiting) {
         return;
     }
-    const bool boot = boot_plugins_listed_;
+    const bool boot = boot_plugins_listed_ && !restarting_plugins_;
     // At boot, game arming that has failed never frees the Loader gate again,
     // and no plugin can be started without it (nor by Start in homebrew): the
     // rest are recorded as not started, with game arming's result, at once,
@@ -1673,6 +1716,8 @@ void HenServer::stepReloadPlugins() {
         }
         if (boot) {
             recordBootPluginOutcome(reload_plugins_[reload_plugin_next_].name);
+        } else if (restarting_plugins_) {
+            // No report counts these.
         } else if (R_FAILED(action_status_.result)) {
             reload_status_.plugins_failed++;
         } else {
@@ -1711,7 +1756,7 @@ void HenServer::stepReloadPlugins() {
         } else {
             if (boot) {
                 recordBootPlugin(request.name.name, "failed to start", 0, rc);
-            } else {
+            } else if (!restarting_plugins_) {
                 reload_status_.plugins_failed++;
             }
             reload_plugin_next_++;
@@ -1722,6 +1767,10 @@ void HenServer::stepReloadPlugins() {
     reload_plugins_ = nullptr;
     if (boot) {
         writeBootPluginStatus();
+        return;
+    }
+    if (restarting_plugins_) {
+        restarting_plugins_ = false;
         return;
     }
     reload_status_.phase = HenReloadPhase_Finished;

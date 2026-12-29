@@ -45,6 +45,7 @@ bool otherApplicationRuns(u64 allowed_process) {
 Result HenReloader::begin(const Request& request) {
     request_ = request;
     replaced_ = false;
+    stopped_plugins_ = false;
     finished_.store(false, std::memory_order_relaxed);
     cancelled_.store(false);
     committed_.store(false);
@@ -142,8 +143,18 @@ Result HenReloader::run() {
     HenReloadFinish finish = {};
     finish.reload_count = request_.reload_count;
     bool changed = false;
-    Result rc = 0;
-    for (u32 attempt = 0; attempt < RemoveAttempts; attempt++) {
+    Result stop_result = 0;
+    mark(HenReloadStage_CheckIdle);
+    Result rc = otherApplicationRuns(request_.client_process) ? KAIHEN_RESULT_PLUGIN_BUSY
+                                                              : checkCancelled();
+    const bool proceed = R_SUCCEEDED(rc);
+    if (proceed) {
+        mark(HenReloadStage_Plugins);
+        stopped_plugins_ = true;
+        stop_result = launcher_.stopPlugins(request_.plugins, request_.plugin_count,
+                                            request_.own_process, process);
+    }
+    for (u32 attempt = 0; proceed && attempt < RemoveAttempts; attempt++) {
         if (attempt) svcSleepThread(RemoveRetryNs);
         mark(HenReloadStage_CheckIdle);
         rc = otherApplicationRuns(request_.client_process) ? KAIHEN_RESULT_PLUGIN_BUSY : 0;
@@ -171,9 +182,7 @@ Result HenReloader::run() {
         if (R_SUCCEEDED(first)) first = result;
     };
     layeredfs_.releaseLaunches();
-    mark(HenReloadStage_Plugins);
-    note(launcher_.stopPlugins(request_.plugins, request_.plugin_count,
-                               request_.own_process, process));
+    note(stop_result);
 
     mark(HenReloadStage_SwitchRo);
     for (u32 attempt = 0; attempt < ConnectAttempts; attempt++) {

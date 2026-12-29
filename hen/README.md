@@ -123,17 +123,19 @@ the HOME Menu: hbmenu's sessions with the old HEN are gone.
 1. HEN starts the new HEN beside itself, as it starts a plugin, and copies it
    every handle that the bootstrap gave. Up to here a failure ends the new
    process and the old HEN goes on. So does closing the app that asked, or
-   `CancelReload`. From the next step on the reload finishes without the app.
-2. With Loader's FS requests held, it removes LayeredFS's entry branches from
+   `CancelReload`. From step 3 on the reload finishes without the app.
+2. It stops the plugins. If the reload fails before LayeredFS changes, the old
+   HEN starts them again.
+3. With Loader's FS requests held, it removes LayeredFS's entry branches from
    FS, waits until no FS worker is in the resident, and removes the rest. The
    6 MiB that LayeredFS added to FS's heap stay, and the new HEN uses them
    again, so FS does not grow with each reload. Only a HEN that needs a larger
    region adds its own.
-3. It stops the plugins, points RO at the new HEN and exits.
-4. The new HEN replaces RO (`source/ro_reloader.cpp`): it starts
+4. It points RO at the new HEN and exits.
+5. The new HEN replaces RO (`source/ro_reloader.cpp`): it starts
    `/kaihen/bin/ro/main` beside the running RO, ends that one, and connects to
    the new one. Up to the old RO's end a failure leaves it running.
-5. It reads `kaihen.ini`, installs its own LayeredFS and starts the plugins
+6. It reads `kaihen.ini`, installs its own LayeredFS and starts the plugins
    in `/kaihen/plugins` as at boot, without those whose folder has
    `flags/manual.flag`.
 
