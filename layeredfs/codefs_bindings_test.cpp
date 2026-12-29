@@ -90,7 +90,11 @@ int main() {
     assert(isCodeFsPackageDonor(&table,
                                 reinterpret_cast<void*>(0x100008)));
     assert(!isCodeFsPackageDonor(&table, &first_object));
-    table.excluded_donor_object = 0;
+    releaseCodeFsPackageDonor(&table, &first_object);
+    assert(table.excluded_donor_object == 0x100000);
+    releaseCodeFsPackageDonor(&table, reinterpret_cast<void*>(0x100008));
+    assert(!isCodeFsPackageDonor(&table,
+                                 reinterpret_cast<void*>(0x100008)));
 
     CodeFsBinding* slot = claimCodeFsBinding(&table, &first_object);
     assert(slot);

@@ -99,6 +99,7 @@ void LayeredFsController::setConfig(const KaihenConfig& config) {
     enabled_ = config.layeredfs_enabled;
     module_settings_ = {};
     module_settings_.attach = config.modules_attach;
+    module_settings_.creport = config.modules_creport;
     static_assert(KaihenMaxGameSections <= LayeredFs::CodeFsModuleOverrideCapacity);
     for (size_t index = 0; index < config.game_count; index++) {
         const KaihenGameSettings& game = config.games[index];

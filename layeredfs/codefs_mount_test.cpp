@@ -90,8 +90,13 @@ std::vector<uint8_t> textBytes(const char* text) {
     return {text, text + std::strlen(text)};
 }
 
-/// The native policy, nx-hbloader, the attach module, the loose policy or
-/// the package on SD.
+/// kaiHEN's creport on SD, when present.
+bool creport_exists = true;
+int creport_file = 6;
+constexpr int64_t CreportSize = 0x8000;
+
+/// The native policy, nx-hbloader, the attach module, kaiHEN's creport, the
+/// loose policy or the package on SD.
 uint32_t openFile(void* fs, CodeFsFileOutput* out, const char* path,
                   uint32_t mode) {
     assert(mode == 1);
@@ -108,6 +113,11 @@ uint32_t openFile(void* fs, CodeFsFileOutput* out, const char* path,
     if (fs == &sd_fs && std::strcmp(path, AttachModulePath) == 0) {
         if (!module_exists) return 0x202;
         *out->value = &module_file;
+        return 0;
+    }
+    if (fs == &sd_fs && std::strcmp(path, CreportPath) == 0) {
+        if (!creport_exists) return 0x202;
+        *out->value = &creport_file;
         return 0;
     }
     assert(fs == &sd_fs);
@@ -186,6 +196,10 @@ uint32_t sizeFile(void* file, int64_t* out) {
         *out = plugin->size;
         return 0;
     }
+    if (file == &creport_file) {
+        *out = CreportSize;
+        return 0;
+    }
     size_t length = 0;
     fileBytes(file, &length);
     *out = length;
@@ -193,7 +207,8 @@ uint32_t sizeFile(void* file, int64_t* out) {
 }
 
 void releaseFile(void* file) {
-    if (file == &loader_file || file == &module_file || openPlugin(file)) return;
+    if (file == &loader_file || file == &module_file || file == &creport_file ||
+        openPlugin(file)) return;
     size_t length = 0;
     fileBytes(file, &length);
 }
@@ -470,6 +485,85 @@ void testPluginModules(const CodeFsFileMethods& file_methods,
     plugin_files.clear();
 }
 
+/// creport is a system program. Its exefs folder is named after its whole
+/// program ID, and its view does not get the attach module.
+void testSystemProgram(const CodeFsFileMethods& file_methods,
+                       const CodeFsDirectoryMethods& directory_methods) {
+    static CodeFsMountWorkspace workspace;
+    const uint64_t creport = 0x0400000000000036ull;
+    const CodeFsFileSpec rtld[] = {{"rtld", 0x3000}};
+    loose_folder_exists = true;
+    patch_folder_exists = false;
+    loose_files = rtld;
+    loose_file_count = 1;
+    package.clear();
+    policy[0xc] = 1;
+    std::memcpy(policy + 0x90, &creport, sizeof(creport));
+
+    const auto result = prepareCodeFsMount(&native_fs, &sd_fs, creport,
+                                           file_methods, directory_methods,
+                                           &workspace, true);
+    assert(result.status == CodeFsMountStatus::Ready);
+    assert(std::strcmp(observed_loose_path,
+                       "/kaihen/contents/0400000000000036/exefs") == 0);
+    assert(workspace.view_count == 4 && !workspace.module_count);
+    const auto* entry = findCodeFsViewEntry(workspace.view, workspace.view_count,
+                                            "/rtld");
+    assert(entry && entry->source == CodeFsSource::Loose && entry->size == 0x3000);
+    assert(!findCodeFsViewEntry(workspace.view, workspace.view_count, "/subsdk0"));
+}
+
+/// kaiHEN's creport: creport's view gets it as its rtld even without mods. A
+/// mod's own rtld takes its place.
+void testCreport(const CodeFsFileMethods& file_methods,
+                 const CodeFsDirectoryMethods& directory_methods) {
+    static CodeFsMountWorkspace workspace;
+    loose_folder_exists = false;
+    patch_folder_exists = false;
+    package.clear();
+    std::memcpy(policy + 0x90, &CreportProgramId, sizeof(CreportProgramId));
+
+    auto result = prepareCodeFsMount(&native_fs, &sd_fs, CreportProgramId,
+                                     file_methods, directory_methods,
+                                     &workspace, false, nullptr, true);
+    assert(result.status == CodeFsMountStatus::Ready && workspace.view_count == 4);
+    const auto* rtld = findCodeFsViewEntry(workspace.view, workspace.view_count,
+                                           "/rtld");
+    assert(rtld && rtld->source == CodeFsSource::Module &&
+           rtld->size == CreportSize);
+    assert(std::strcmp(workspace.module_paths[0], CreportPath) == 0);
+
+    const CodeFsFileSpec mod_rtld[] = {{"rtld", 0x3000}};
+    loose_folder_exists = true;
+    loose_files = mod_rtld;
+    loose_file_count = 1;
+    result = prepareCodeFsMount(&native_fs, &sd_fs, CreportProgramId,
+                                file_methods, directory_methods, &workspace,
+                                false, nullptr, true);
+    assert(result.status == CodeFsMountStatus::Ready && workspace.view_count == 4);
+    rtld = findCodeFsViewEntry(workspace.view, workspace.view_count, "/rtld");
+    assert(rtld && rtld->source == CodeFsSource::Loose && !workspace.module_count);
+
+    // Without the setting or the file, creport keeps its native CodeFS.
+    // Another system program never gets kaiHEN's creport.
+    loose_folder_exists = false;
+    result = prepareCodeFsMount(&native_fs, &sd_fs, CreportProgramId,
+                                file_methods, directory_methods, &workspace,
+                                false, nullptr, false);
+    assert(result.status == CodeFsMountStatus::NativeOnly);
+    creport_exists = false;
+    result = prepareCodeFsMount(&native_fs, &sd_fs, CreportProgramId,
+                                file_methods, directory_methods, &workspace,
+                                false, nullptr, true);
+    assert(result.status == CodeFsMountStatus::NativeOnly);
+    creport_exists = true;
+    const uint64_t applet = 0x010000000000100dull;
+    std::memcpy(policy + 0x90, &applet, sizeof(applet));
+    result = prepareCodeFsMount(&native_fs, &sd_fs, applet, file_methods,
+                                directory_methods, &workspace, false, nullptr, true);
+    assert(result.status == CodeFsMountStatus::NativeOnly);
+}
+
 } // namespace
 
 int main() {
@@ -629,15 +723,6 @@ int main() {
 
     patch_folder_exists = false;
     loose_folder_exists = true;
-    // A system program's policy keeps the native CodeFS.
-    const uint64_t system_id = 0x010000000000100dull;
-    std::memcpy(policy + 0x90, &system_id, sizeof(system_id));
-    result = prepareCodeFsMount(&native_fs, &sd_fs, program_id, file_methods,
-                                directory_methods, &workspace);
-    assert(result.status == CodeFsMountStatus::NativeOnly);
-    assert(result.identity_status == CodeFsIdentityStatus::UnsupportedProgram);
-    assert(workspace.view_count == 0);
-
     const uint64_t other_native_id = 0x0400000000017001ull;
     std::memcpy(policy + 0x90, &other_native_id, sizeof(other_native_id));
     result = prepareCodeFsMount(&native_fs, &sd_fs, program_id, file_methods,
@@ -699,4 +784,6 @@ int main() {
 
     testAttachModule(file_methods, directory_methods, program_id);
     testPluginModules(file_methods, directory_methods, program_id);
+    testSystemProgram(file_methods, directory_methods);
+    testCreport(file_methods, directory_methods);
 }

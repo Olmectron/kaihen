@@ -370,7 +370,8 @@ Result GameArm::publishCodeFsDonor(u64 object) {
 
     u64 observed = 0;
     Result rc = channel.read(address, &observed, sizeof(observed));
-    if (R_SUCCEEDED(rc) && observed != published_donor_object_)
+    // The resident clears it when Loader closes the package's object.
+    if (R_SUCCEEDED(rc) && observed && observed != published_donor_object_)
         rc = UnexpectedState;
     if (R_SUCCEEDED(rc))
         rc = channel.write(address, &object, sizeof(object));

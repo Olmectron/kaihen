@@ -34,6 +34,7 @@ void testDefaults() {
     const KaihenConfig config = parse("", &problems);
     assert(config.layeredfs_enabled);
     assert(config.modules_attach);
+    assert(config.modules_creport);
     assert(config.hbloader_override_button == KaihenButton_R);
     assert(!config.log_sd);
     assert(!problems.malformed_lines && !problems.invalid_values);
@@ -115,6 +116,7 @@ void testModulesAndGames() {
     KaihenConfig config = parse(
         "[modules]\n"
         "attach = 1\n"
+        "creport = 0\n"
         "[game.0400486024dec000]\n"
         "attach = 0\n"
         "[game.0400F2C0115B6001]\n"
@@ -122,7 +124,8 @@ void testModulesAndGames() {
         "[game.0400486024dec000]\n"
         "attach = 0\n",
         &problems);
-    assert(config.modules_attach && config.game_count == 2);
+    assert(config.modules_attach && !config.modules_creport &&
+           config.game_count == 2);
     assert(config.games[0].program_id == 0x0400486024dec000ull &&
            config.games[0].has_attach && !config.games[0].attach);
     assert(config.games[1].program_id == 0x0400f2c0115b6001ull &&

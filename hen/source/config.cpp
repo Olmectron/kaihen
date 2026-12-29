@@ -159,6 +159,8 @@ bool applySetting(Text section, Text key, Text value, KaihenConfig* config) {
         return parseBool(value, &config->layeredfs_enabled);
     if (section.equals("modules") && key.equals("attach"))
         return parseBool(value, &config->modules_attach);
+    if (section.equals("modules") && key.equals("creport"))
+        return parseBool(value, &config->modules_creport);
     if (section.equals("hbloader") && key.equals("override_key"))
         return parseButton(value, &config->hbloader_override_button);
     if (section.equals("log") && key.equals("sd"))

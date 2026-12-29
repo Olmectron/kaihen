@@ -116,13 +116,22 @@ struct CodeFsMountResult {
 inline constexpr char AttachModulePath[] = "/kaihen/bin/attach/subsdk";
 static_assert(sizeof(AttachModulePath) <= CodeFsModPathCapacity);
 
+/// creport's program ID. The system starts creport when a program crashes.
+inline constexpr uint64_t CreportProgramId = 0x0400000000000036;
+/// kaiHEN's creport on the SD card, as the release installs it.
+inline constexpr char CreportPath[] = "/kaihen/bin/creport/rtld";
+static_assert(sizeof(CreportPath) <= CodeFsModPathCapacity);
+
 /// Prepare an ExeFS view for one *already qualified native* CodeFS object.
 /// This function does not install a hook or publish the workspace to readers.
 /// The caller owns its FS-heap allocation and must retain it for the object's
 /// full lifetime. It must call the unhooked FS methods to avoid recursion.
 /// With @p add_module, a 64-bit game's view, Switch 2 or Switch 1, also gets
 /// kaiHEN's attach module (AttachModulePath) and those of @p folders, when
-/// there are such files: such a game gets a view even without mods. Modules that find no free slot are left out.
+/// there are such files: such a game gets a view even without mods. Modules
+/// that find no free slot are left out. With @p serve_creport, creport's view
+/// gets kaiHEN's creport (CreportPath) as its rtld, when that file exists and
+/// the view has no rtld of its own.
 CodeFsMountResult prepareCodeFsMount(void* native_filesystem,
                                      void* sd_filesystem,
                                      uint64_t requested_program_id,
@@ -130,7 +139,8 @@ CodeFsMountResult prepareCodeFsMount(void* native_filesystem,
                                      const CodeFsDirectoryMethods& directory_methods,
                                      CodeFsMountWorkspace* workspace,
                                      bool add_module = false,
-                                     const CodeFsModuleFolders* folders = nullptr);
+                                     const CodeFsModuleFolders* folders = nullptr,
+                                     bool serve_creport = false);
 
 /// nx-hbloader on the SD card, as the release installs it.
 inline constexpr char HomebrewLoaderPath[] = "/kaihen/bin/game/main";

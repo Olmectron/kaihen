@@ -156,7 +156,7 @@ extern "C" void layeredfsObserveCodeFsMount(
     if (result || !output || !output->value || !*output->value ||
         !layeredfsSdFilesystem ||
         !layeredfsFsFileRead || !layeredfsCodeFsOpenFileOriginal ||
-        !isApplicationProgramId(requested_program_id)) return;
+        !isCodeFsProgramId(requested_program_id)) return;
 
     // The native mount returns the wrapper base through the output slot.
     // Its filesystem interface is at +8, like the qualified SD wrapper.
@@ -180,7 +180,8 @@ extern "C" void layeredfsObserveCodeFsMount(
                              directoryMethods(), &slot->workspace,
                              codeFsAttachesModule(layeredfsCodeFsBindings,
                                                   requested_program_id),
-                             &slot->workspace.module_folders);
+                             &slot->workspace.module_folders,
+                             layeredfsCodeFsBindings->modules.creport != 0);
     publishCodeFsBinding(slot,
         prepared.status == CodeFsMountStatus::Ready &&
         slot->workspace.program_id == requested_program_id);
@@ -372,6 +373,7 @@ extern "C" void layeredfsRetireCodeFsMount(void* object) {
     // The native release decremented the wrapper reference from one to zero
     // before reaching this branch. The interface is still intact until the
     // displaced load resumes the native destructor.
-    LayeredFs::retireCodeFsBinding(
-        layeredfsCodeFsBindings, static_cast<uint8_t*>(object) + 8);
+    uint8_t* const filesystem = static_cast<uint8_t*>(object) + 8;
+    LayeredFs::releaseCodeFsPackageDonor(layeredfsCodeFsBindings, filesystem);
+    LayeredFs::retireCodeFsBinding(layeredfsCodeFsBindings, filesystem);
 }

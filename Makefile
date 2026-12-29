@@ -4,6 +4,7 @@
 #   hen/build/main                HEN
 #   bootstrap/build/bootstrap.bin the native bootstrap
 #   attach/build/subsdk           the attach module that LayeredFS adds to games
+#   creport/build/rtld            the rtld that LayeredFS adds to creport
 #   libkaihen/build/            the homebrew API library the devkit ships
 #
 #   make                     with an installed devkit ($DEVKITPRO/libounce)
@@ -14,7 +15,7 @@ DEVKITPRO ?= /opt/devkitpro
 LIBOUNCE ?= $(DEVKITPRO)/libounce
 export DEVKITPRO LIBOUNCE
 
-COMPONENTS := libkaihen ro hen bootstrap attach
+COMPONENTS := libkaihen ro hen bootstrap attach creport
 
 all: $(COMPONENTS)
 
@@ -24,7 +25,8 @@ $(COMPONENTS):
 # make sdout: everything a console needs, laid out as the SD card's root, so the
 # contents of sdout/ can be copied straight onto the card (merging with what is
 # there), built natively with the installed devkit (no Docker):
-#   kaihen/bin/ro/main, kaihen/bin/hen/main, kaihen/bin/attach/subsdk
+#   kaihen/bin/ro/main, kaihen/bin/hen/main, kaihen/bin/attach/subsdk,
+#   kaihen/bin/creport/rtld
 #                          built here
 #   kaihen/bin/game/main   nx-hbloader, at the commit the Dockerfile pins, with
 #                          release/patches/hbloader-*.patch applied (fetched and
@@ -68,10 +70,11 @@ sdout: all $(HBLOADER_MAIN) $(BASE_ZIP)
 	cp -R $(BASE_DIR)/sdcard/. $(SDOUT)/
 	cp -R $(BASE_DIR)/licenses $(SDOUT)/kaihen/licenses
 	mkdir -p $(SDOUT)/kaihen/bin/ro $(SDOUT)/kaihen/bin/hen $(SDOUT)/kaihen/bin/attach \
-		$(SDOUT)/kaihen/bin/game
+		$(SDOUT)/kaihen/bin/creport $(SDOUT)/kaihen/bin/game
 	cp ro/build/main $(SDOUT)/kaihen/bin/ro/main
 	cp hen/build/main $(SDOUT)/kaihen/bin/hen/main
 	cp attach/build/subsdk $(SDOUT)/kaihen/bin/attach/subsdk
+	cp creport/build/rtld $(SDOUT)/kaihen/bin/creport/rtld
 	cp $(HBLOADER_MAIN) $(SDOUT)/kaihen/bin/game/main
 	cp bootstrap/build/bootstrap.bin $(SDOUT)/kaihen/bootstrap.bin
 	rm -rf $(BASE_DIR)

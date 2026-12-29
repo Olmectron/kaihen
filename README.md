@@ -21,10 +21,13 @@ There are also various fake kaiHEN downloads going around, so please be careful!
 - `hen/`: HEN service. It starts the homebrew loader when a
   native game is opened with R held, gives each program its own session on
   an SM proxy, and serves the homebrew interface. See `hen/README.md`.
-- `layeredfs/`: game mods from the SD card. HEN installs it into the FS
-  process when it starts. See `layeredfs/README.md`.
+- `layeredfs/`: game and system program mods from the SD card. HEN installs it
+  into the FS process when it starts. See `layeredfs/README.md`.
 - `attach/`: a small module that LayeredFS adds to Switch 2 games, so that
   plugins can reach the running game. See `attach/README.md`.
+- `creport/`: a creport replacement that LayeredFS adds to the system's
+  `creport`, so that a crashing program leaves a full report in the error log.
+  See `creport/README.md`.
 - `libkaihen/`: kaiHEN's homebrew API, with added JIT support.
 - `common/`: code and protocol definitions.
 
@@ -81,7 +84,7 @@ docker build --output out .
 ```
 
 writes `out/ro/main`, `out/hen/main`, `out/attach/subsdk`,
-`out/bootstrap.bin` and `out/libkaihen/`.
+`out/creport/rtld`, `out/bootstrap.bin` and `out/libkaihen/`.
 
 ```sh
 docker build --build-arg RELEASE=1 --output out .
@@ -91,7 +94,8 @@ writes the release, `out/kaiHEN.zip`. Its `sdcard/` folder is the SD card:
 nx-hbmenu (`sdcard/hbmenu.nro`), RO, kaiHEN and nx-hbloader
 (`sdcard/kaihen/bin/ro/main`, `sdcard/kaihen/bin/hen/main`,
 `sdcard/kaihen/bin/game/main`), the attach module
-(`sdcard/kaihen/bin/attach/subsdk`), OunceShell
+(`sdcard/kaihen/bin/attach/subsdk`), the creport replacement
+(`sdcard/kaihen/bin/creport/rtld`), OunceShell
 (`sdcard/switch/ounceshell/ounceshell.nro`, a file manager with an FTP server), and the
 shared libraries of dynamically linked programs from the devkit's packages
 (`sdcard/kaihen/lib/`), all built at the commits that the Dockerfile names.

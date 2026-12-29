@@ -219,6 +219,12 @@ bool isCodeFsPackageDonor(const CodeFsBindingTable* table,
            reinterpret_cast<uint64_t>(filesystem_interface) == donor + 8;
 }
 
+void releaseCodeFsPackageDonor(CodeFsBindingTable* table,
+                               const void* filesystem_interface) {
+    if (!isCodeFsPackageDonor(table, filesystem_interface)) return;
+    __atomic_store_n(&table->excluded_donor_object, 0, __ATOMIC_RELEASE);
+}
+
 bool claimCodeFsDirectory(CodeFsBindingTable* table, void* directory,
                           void* filesystem, uint32_t mode) {
     if (!table || !directory || !filesystem) return false;

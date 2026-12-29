@@ -96,17 +96,19 @@ void scanPatchRoot(void* sd_filesystem,
     if (scan.status != SdTreeScanStatus::Success) workspace->patch_count = 0;
 }
 
-/// Writes the ID that a game's folders on SD have, "0400000000016000", and
-/// a terminating zero: the program ID with its last three digits cleared, as
-/// contentsFolderId in storage_bindings.cpp has it.
+/// Writes the ID that a program's folders on SD have, "0400000000016000", and
+/// a terminating zero. A game's is its program ID with the last three digits
+/// cleared, as contentsFolderId in storage_bindings.cpp has it. A system
+/// program's is its whole program ID.
 void formatFolderId(char* out, uint64_t program_id) {
-    const uint64_t base_id = program_id & ~0xfffull;
+    const uint64_t base_id = isApplicationProgramId(program_id)
+        ? program_id & ~0xfffull : program_id;
     for (int shift = 60; shift >= 0; shift -= 4) *out++ = Hex[(base_id >> shift) & 0xf];
     *out = '\0';
 }
 
 bool formatLoosePath(char (&path)[CodeFsModPathCapacity], uint64_t program_id) {
-    if (!isApplicationProgramId(program_id)) return false;
+    if (!isCodeFsProgramId(program_id)) return false;
     size_t position = 0;
     for (size_t index = 0; PathPrefix[index]; index++) {
         path[position++] = PathPrefix[index];
@@ -502,7 +504,8 @@ CodeFsMountResult prepareCodeFsMount(void* native_filesystem,
                                      const CodeFsDirectoryMethods& directory_methods,
                                      CodeFsMountWorkspace* workspace,
                                      bool add_module,
-                                     const CodeFsModuleFolders* folders) {
+                                     const CodeFsModuleFolders* folders,
+                                     bool serve_creport) {
     const CodeFsScanResult no_scan = {CodeFsScanStatus::InvalidInput, 0};
     if (!native_filesystem || !sd_filesystem || !workspace) {
         return {CodeFsMountStatus::InvalidInput,
@@ -534,10 +537,15 @@ CodeFsMountResult prepareCodeFsMount(void* native_filesystem,
         workspace->package_files, CodeFsMaxFiles, &package_count) ==
         CodeFsPackageStatus::Success;
     const bool has_mods = loose_count || workspace->has_package || workspace->patch_count;
-    if (add_module)
+    // Only games get modules, not the system programs that also have a view.
+    if (add_module && isApplicationProgramId(requested_program_id))
         listModules(sd_filesystem, file_methods, directory_methods, workspace,
                     folders, requested_program_id);
-    if (!has_mods && !workspace->module_count) {
+    uint64_t rtld_size = 0;
+    const bool rtld = serve_creport &&
+        requested_program_id == CreportProgramId &&
+        sdFileSize(sd_filesystem, file_methods, CreportPath, &rtld_size);
+    if (!has_mods && !workspace->module_count && !rtld) {
         return {CodeFsMountStatus::NativeOnly,
                 CodeFsIdentityStatus::NotChecked, loose_scan,
                 CodeFsViewResult::InvalidInput};
@@ -599,7 +607,22 @@ CodeFsMountResult prepareCodeFsMount(void* native_filesystem,
                            static_cast<uint32_t>(added)))
         added++;
     workspace->module_count = added;
-    if (!added && !has_mods) {
+    // kaiHEN's creport is creport's rtld unless a mod brings its own.
+    const bool rtld_added = rtld && view_count < CodeFsMaxFiles &&
+        !findCodeFsViewEntry(workspace->view, view_count, "/rtld");
+    if (rtld_added) {
+        CodeFsViewEntry& entry = workspace->view[view_count++];
+        constexpr char Name[] = "rtld";
+        for (size_t index = 0; index < sizeof(Name); index++)
+            entry.name[index] = Name[index];
+        entry.size = rtld_size;
+        entry.source = CodeFsSource::Module;
+        entry.source_index = 0;
+        // creport is not a game, so its rtld is its only module.
+        for (size_t index = 0; index < sizeof(CreportPath); index++)
+            workspace->module_paths[0][index] = CreportPath[index];
+        workspace->module_count = 1;
+    } else if (!added && !has_mods) {
         return {CodeFsMountStatus::NativeOnly, identity.status, native_scan,
                 view_result};
     }
