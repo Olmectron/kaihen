@@ -17,6 +17,7 @@
 #include <cstring>
 #include "../libkaihen/include/kaihen/protocol.h"
 #include "plugin_folder.hpp"
+#include "result.hpp"
 
 static_assert(ounce::PluginNameSize == HEN_PLUGIN_NAME_SIZE);
 
@@ -139,10 +140,14 @@ Result openPluginSdCard(Handle fs_root, FsFileSystem* out) {
     Service root = {};
     serviceCreate(&root, fs_root);
     root.own_handle = false;
-    return serviceDispatch(&root, FsProxyCommand_OpenSdCardFileSystem,
+    R_TRY(serviceDispatch(&root, FsProxyCommand_OpenSdCardFileSystem,
         .out_num_objects = 1,
         .out_objects = &out->s,
-    );
+    ));
+    // Files and directories opened on a domain share its session. Without a
+    // domain, each one has a session of its own.
+    serviceConvertToDomain(&out->s);
+    return 0;
 }
 
 Result movePluginIntoFolder(FsFileSystem* sd, const char* name) {
