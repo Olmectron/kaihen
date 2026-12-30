@@ -23,7 +23,7 @@ struct CmifRequest {
     bool valid;          ///< The CMIF header is complete and has the request magic.
     u32 command_id;
     const u8* data;      ///< The bytes after the CMIF header.
-    size_t data_size;    ///< Rounded up to whole words, so it can include padding.
+    size_t data_size;    ///< Up to the end of the HIPC data words. The client's alignment padding can make it a few bytes longer than the payload.
 };
 
 /// Closes a handle that is open and marks it closed.

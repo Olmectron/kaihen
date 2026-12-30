@@ -8,7 +8,7 @@ OUT := build
 SOURCES := $(wildcard source/*.cpp)
 OBJECTS := $(patsubst source/%.cpp,$(OUT)/%.o,$(SOURCES))
 # Code that HEN shares with the bootstrap.
-OBJECTS += $(OUT)/policy_package.o $(OUT)/sd_writer.o
+OBJECTS += $(OUT)/policy_package.o $(OUT)/sd_writer.o $(OUT)/plugin_folder.o
 # The built-in LayeredFS: its installer and the code HEN shares with the
 # resident image, from ../layeredfs.
 LAYEREDFS := ../layeredfs

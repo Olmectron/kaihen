@@ -132,6 +132,7 @@ class GameArm {
                               u64& title, u8& storage) const;
     Result initializeInput();
     InputChoice sampleOverrideButton();
+    void reapplyInputSettings();
     void fault(Result result);
 
     HenGameConfig configuration_ = {};
@@ -165,6 +166,9 @@ class GameArm {
     u64 second_mount_deadline_ = 0;
     bool input_ready_ = false;
     u64 override_button_ = HidNpadButton_R;
+    /// When the pad settings may be applied again (reapplyInputSettings).
+    u64 input_reapply_tick_ = 0;
+    bool input_reapplied_logged_ = false;
     u64 active_title_ = 0;
     u8 active_storage_ = 0;
     bool configured_ = false;

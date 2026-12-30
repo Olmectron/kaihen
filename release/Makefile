@@ -8,8 +8,9 @@
 #     kaihen/bin/hen/main        kaiHEN
 #     kaihen/bin/game/main       nx-hbloader
 #     kaihen/bin/attach/subsdk   the attach module that LayeredFS adds to games
-#     kaihen/bootstrap.bin       the native bootstrap, which Civ-Autoloader
-#                                reads from the card
+#     kaihen/bin/creport/rtld    the rtld that LayeredFS adds to creport
+#     kaihen/bootstrap.bin       the native bootstrap, for loaders that read it
+#                                from the card (Civ-Autoloader)
 #     kaihen/lib/                the shared libraries of dynamically linked
 #                                programs
 #     kaihen/system.json         those libraries, by devkit package, with
@@ -17,13 +18,16 @@
 #     switch/ounceshell/ounceshell.nro
 #                                OunceShell, the VitaShell port, in the folder
 #                                that holds its settings
+#   bootstrap.bin                the same bootstrap; the host reads it during
+#                                acquisition
 #   licenses/                    the licenses of everything above
 #
 # The Dockerfile runs this with RELEASE=1 and sets the sources and commits:
 #   make -f release/Makefile RELEASE_ZIP=FILE \
 #       HBLOADER_URL=... HBLOADER_COMMIT=... HBMENU_URL=... HBMENU_COMMIT=... \
 #       OUNCESHELL_URL=... OUNCESHELL_COMMIT=... VERSION=...
-# VERSION is the release's version, for kaihen/system.json.
+# VERSION is the release's version, for kaihen/system.json and creport's
+# reports.
 DEVKITPRO ?= /opt/devkitpro
 RELEASE_ZIP ?= build/kaiHEN.zip
 VERSION ?= dev
@@ -94,8 +98,16 @@ all: $(RELEASE_ZIP)
 kaihen:
 	$(MAKE) -f Makefile
 
-$(HBLOADER)/build/clean/main:
+# kaiHEN's changes to nx-hbloader, applied in name order to the pinned commit.
+# hbloader-frame-counter.patch: a frame-rate block, whose address each program
+# gets as the ABI entry 'OFPS'; a libounce that knows the key counts its
+# pictures there, and Status Monitor reads it through ro:dmnt.
+# A changed patch rebuilds hbloader.
+HBLOADER_PATCHES := $(sort $(wildcard release/patches/hbloader-*.patch))
+
+$(HBLOADER)/build/clean/main: $(HBLOADER_PATCHES)
 	$(call checkout,$(HBLOADER),$(HBLOADER_URL),$(HBLOADER_COMMIT))
+	$(foreach patch,$(HBLOADER_PATCHES),git -C $(HBLOADER) apply $(CURDIR)/$(patch) &&) true
 	$(MAKE) -C $(HBLOADER)/switch2 -f Makefile.clean \
 	    KAIHEN_INCLUDE=$(CURDIR)/libkaihen/include
 
@@ -107,29 +119,37 @@ $(OUNCESHELL)/build/switch2/ounceshell.nro:
 	$(call checkout,$(OUNCESHELL),$(OUNCESHELL_URL),$(OUNCESHELL_COMMIT))
 	$(MAKE) -C $(OUNCESHELL) -f switch2/Makefile
 
-# The zip has two parts:
-#   sdcard/    goes to the SD card as it is: the host copies it whole. The host
-#              also reads kaihen/bin/ro/main during acquisition, and
-#              Civ-Autoloader reads kaihen/bootstrap.bin from the card.
-#   licenses/  the licenses of everything in the zip.
-$(RELEASE_ZIP): kaihen $(HBLOADER)/build/clean/main \
+# The zip has three parts:
+#   sdcard/        goes to the SD card as it is: the host copies it whole.
+#                  The host also reads kaihen/bin/ro/main during acquisition,
+#                  and loaders that start from the card (Civ-Autoloader) read
+#                  kaihen/bootstrap.bin.
+#   bootstrap.bin  the host reads it itself during acquisition.
+#   licenses/      the licenses of everything in the zip.
+# stage: the zip's contents in $(STAGE) (make sdout copies them onto the card's layout).
+stage: kaihen $(HBLOADER)/build/clean/main \
         $(HBMENU)/build/nro/nro/hbmenu.nro $(OUNCESHELL)/build/switch2/ounceshell.nro
 	rm -rf $(STAGE)
 	mkdir -p $(STAGE)/sdcard/kaihen/bin/ro $(STAGE)/sdcard/kaihen/bin/hen \
 		$(STAGE)/sdcard/kaihen/bin/game $(STAGE)/sdcard/kaihen/bin/attach \
+		$(STAGE)/sdcard/kaihen/bin/creport \
 		$(STAGE)/sdcard/kaihen/lib $(STAGE)/sdcard/switch/ounceshell
+	cp bootstrap/build/bootstrap.bin $(STAGE)/bootstrap.bin
 	cp bootstrap/build/bootstrap.bin $(STAGE)/sdcard/kaihen/bootstrap.bin
 	cp ro/build/main $(STAGE)/sdcard/kaihen/bin/ro/main
 	cp $(HBMENU)/build/nro/nro/hbmenu.nro $(STAGE)/sdcard/hbmenu.nro
 	cp hen/build/main $(STAGE)/sdcard/kaihen/bin/hen/main
 	cp attach/build/subsdk $(STAGE)/sdcard/kaihen/bin/attach/subsdk
+	cp creport/build/rtld $(STAGE)/sdcard/kaihen/bin/creport/rtld
 	cp $(HBLOADER)/build/clean/main $(STAGE)/sdcard/kaihen/bin/game/main
 	cp $(SHARED_LIBRARIES) $(STAGE)/sdcard/kaihen/lib/
 	sh release/system-manifest.sh "$(VERSION)" $(STAGE)/sdcard $(SYSTEM_COMPONENTS)
 	cp $(OUNCESHELL)/build/switch2/ounceshell.nro $(STAGE)/sdcard/switch/ounceshell/
 	$(copy_licenses)
+
+$(RELEASE_ZIP): stage
 	mkdir -p $(dir $(abspath $@))
 	rm -f $@
 	cd $(STAGE) && zip -q -r -X $(abspath $@) .
 
-.PHONY: all kaihen
+.PHONY: all kaihen stage

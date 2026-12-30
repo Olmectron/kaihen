@@ -28,6 +28,41 @@ int main() {
            0x0400f2c0115b6000ull);
     assert(!LayeredFs::contentsFolderId(0x010000000000100dull));
     assert(!LayeredFs::baseApplicationId(0x0400000000000000ull));
+
+    // The open hook's filter and bindStorage share one rule, so an open the
+    // filter skips could never have bound.
+    constexpr std::uint64_t ErrorApplet = 0x0100000000001005ull;
+    constexpr std::uint64_t HomeMenu = 0x0100000000001000ull;
+    LayeredFs::StorageBindingTable rule = {};
+    assert(LayeredFs::bindStorage(&rule, &objects[1], ProgramA, &view_a));
+    assert(LayeredFs::bindStorage(&rule, &objects[2], NativeProgramA,
+                                  &view_a));
+    assert(!LayeredFs::bindStorage(&rule, &objects[3], ProgramB, &view_a));
+    assert(!LayeredFs::bindStorage(&rule, &objects[3], ErrorApplet, &view_a));
+    assert(!LayeredFs::bindStorage(&rule, &objects[3], 0, &view_a));
+    // baseApplicationId is zero for a program that is not a game, so an
+    // unowned view must not be allowed to serve every system program.
+    LayeredFs::MountedView unowned = {};
+    assert(!LayeredFs::bindStorage(&rule, &objects[3], ProgramA, &unowned));
+    assert(!LayeredFs::bindStorage(&rule, &objects[3], ErrorApplet,
+                                   &unowned));
+    assert(!LayeredFs::lookupStorage(&rule, &objects[3]));
+    assert(!LayeredFs::bindStorage(&table, &objects[0], ErrorApplet,
+                                   &unowned));
+    assert(!LayeredFs::lookupStorage(&table, &objects[0]));
+
+    const LayeredFs::MountedView published[] = {view_a, view_b};
+    assert(LayeredFs::hasMountForProgram(published, 2, ProgramA));
+    assert(LayeredFs::hasMountForProgram(published, 2, NativeProgramA));
+    assert(LayeredFs::hasMountForProgram(published, 2, ProgramB));
+    assert(!LayeredFs::hasMountForProgram(published, 2, ErrorApplet));
+    assert(!LayeredFs::hasMountForProgram(published, 2, HomeMenu));
+    assert(!LayeredFs::hasMountForProgram(published, 2, 0x0100f2c0115b7000ull));
+    assert(!LayeredFs::hasMountForProgram(published, 1, ProgramB));
+    assert(!LayeredFs::hasMountForProgram(published, 0, ProgramA));
+    assert(!LayeredFs::hasMountForProgram(nullptr, 2, ProgramA));
+    assert(!LayeredFs::hasMountForProgram(&unowned, 1, ErrorApplet));
+
     LayeredFs::StorageBindingTable native_binding = {};
     assert(LayeredFs::bindStorage(&native_binding, &objects[0], NativeProgramA,
                                   &view_a));

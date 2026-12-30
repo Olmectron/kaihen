@@ -315,6 +315,20 @@ extern "C" void layeredfsBindOpenResult(std::uint32_t result,
     // file opening, and RomFS parsing run outside FS's open callback.
     if (!context->mount_count)
         return;
+    // Every RomFS open in the system reaches this hook, not just the modded
+    // game's: a library applet's (err, swkbd, controller), the HOME menu's,
+    // and every other title's. Nothing below may touch a storage that no
+    // published view can serve, because the original_size call below re-enters
+    // FS from inside FS's own open continuation. Making that call for every
+    // program in the system froze the library applets and the HOME menu's
+    // launches as soon as one RomFS view was published, whatever that view
+    // replaced: an ExeFS-only mod left them working, while a RomFS file
+    // byte-identical to the game's own did not (issue #41). A program with no
+    // view of its own now takes the same early return as it does when no view
+    // is published at all.
+    if (!LayeredFs::hasMountForProgram(context->mounts, context->mount_count,
+                                       program_id))
+        return;
     std::uint64_t original_size = 0;
     if (context->original_size(*output_slot, &original_size))
         return;

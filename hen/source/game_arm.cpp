@@ -17,6 +17,7 @@
 #include <cstring>
 #include <switch.h>
 #include "game_arm.hpp"
+#include "log.hpp"
 #include "layeredfs_heap_channel.hpp"
 #include "../../common/control.h"
 #include "../../layeredfs/codefs_bindings.hpp"
@@ -54,6 +55,10 @@ constexpr HidNpadIdType InputIds[] = {
 /// How long sampleOverrideButton waits for each controller to post a new
 /// sample.
 constexpr u64 InputSampleIntervalNs = 50000000;
+/// At most how often the pad settings are applied again while no pad answers.
+constexpr u64 InputReapplyIntervalNs = 500000000;
+/// The pad styles HEN reads (the override button comes from the system state).
+constexpr u32 InputStyles = HidNpadStyleSet_NpadStandard | HidNpadStyleTag_NpadSystemExt;
 /// How long Loader stays parked for a game's second code mount. It never
 /// comes when Loader was parked between the two.
 constexpr u64 SecondMountWaitNs = 5000000000;
@@ -365,7 +370,8 @@ Result GameArm::publishCodeFsDonor(u64 object) {
 
     u64 observed = 0;
     Result rc = channel.read(address, &observed, sizeof(observed));
-    if (R_SUCCEEDED(rc) && observed != published_donor_object_)
+    // The resident clears it when Loader closes the package's object.
+    if (R_SUCCEEDED(rc) && observed && observed != published_donor_object_)
         rc = UnexpectedState;
     if (R_SUCCEEDED(rc))
         rc = channel.write(address, &object, sizeof(object));
@@ -512,7 +518,11 @@ bool GameArm::applicationRunning() const {
 /// Parks Loader while the button is held and no application runs. The button
 /// must still be held when a game's first code mount arrives.
 Result GameArm::waitForInput() {
-    if (sampleOverrideButton() != InputChoice::Pressed || applicationRunning()) {
+    const InputChoice choice = sampleOverrideButton();
+    if (choice == InputChoice::Unknown) {
+        reapplyInputSettings();
+    }
+    if (choice != InputChoice::Pressed || applicationRunning()) {
         return 0;
     }
 
@@ -591,8 +601,7 @@ Result GameArm::initializeInput() {
     // libounce client sends the native HID commands and returns their Result.
     const auto configure = [&]() -> Result {
         R_TRY(hidActivateNpadWithRevision(NativeNpadRevision));
-        const u32 styles = HidNpadStyleSet_NpadStandard | HidNpadStyleTag_NpadSystemExt;
-        R_TRY(hidSetSupportedNpadStyleSet(styles));
+        R_TRY(hidSetSupportedNpadStyleSet(InputStyles));
         return hidSetSupportedNpadIdType(InputIds, sizeof(InputIds) / sizeof(InputIds[0]));
     };
     const Result rc = configure();
@@ -601,6 +610,28 @@ Result GameArm::initializeInput() {
         input_ready_ = false;
     }
     return rc;
+}
+
+/// HEN and the plugins are one program to HID (same program ID, no applet), so
+/// they share one set of supported pad styles and IDs, and the last program to
+/// set them wins. A plugin that sets fewer (sys-tune's music thread set the
+/// standard style only, without the system state HEN reads the button from)
+/// leaves HEN seeing no controller, and R at a game's launch is missed. So
+/// while no pad answers, HEN sets its own again, at most every 500 ms. Its set
+/// is a superset of what the known plugins and Ultrahand use, so none of them
+/// loses a pad by it.
+void GameArm::reapplyInputSettings() {
+    if (!input_ready_) return;
+    const u64 now = armGetSystemTick();
+    if (now < input_reapply_tick_) return;
+    input_reapply_tick_ = now + armNsToTicks(InputReapplyIntervalNs);
+    const Result styles = hidSetSupportedNpadStyleSet(InputStyles);
+    const Result ids = hidSetSupportedNpadIdType(InputIds, sizeof(InputIds) / sizeof(InputIds[0]));
+    if (!input_reapplied_logged_) {
+        input_reapplied_logged_ = true;
+        hen::logWrite("hen input: no pad answered; pad settings set again (0x%x, 0x%x)",
+                      static_cast<unsigned>(styles), static_cast<unsigned>(ids));
+    }
 }
 
 /// Whether the last sample of a connected controller has the button. Unlike

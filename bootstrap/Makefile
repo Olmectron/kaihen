@@ -9,8 +9,10 @@ CXXFLAGS := -Os -Wall -Wextra -Werror -Wno-missing-field-initializers -std=gnu++
     -fPIE -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector \
     -ffunction-sections -fdata-sections -MMD -MP \
     -D__SWITCH__ -D__SWITCH2__ -I$(LIBOUNCE)/include
-# The policy package and the SD writer are shared with HEN (../common).
-OBJECTS := $(OUT)/main.o $(OUT)/policies.o $(OUT)/policy_package.o $(OUT)/sd_writer.o
+# The policy package, the SD writer and the plugin folders are shared with HEN
+# (../common).
+OBJECTS := $(OUT)/main.o $(OUT)/policies.o $(OUT)/policy_package.o $(OUT)/sd_writer.o \
+    $(OUT)/plugin_folder.o
 
 all: $(OUT)/bootstrap.bin
 

@@ -66,13 +66,35 @@ static void testModuleSettings() {
     assert(!codeFsAttachesModule(&table, 0x0400000000016000ull));
 }
 
+// The folders are copied whole, and none while HEN writes them.
+static void testModuleFolders() {
+    static CodeFsBindingTable table = {};
+    static CodeFsModuleFolders folders = {};
+    folders.count = 3;
+    assert(readCodeFsModuleFolders(&table, &folders) && folders.count == 0);
+    table.module_folders.count = 1000;   // bounded
+    table.module_folders.paths[0][0] = 'a';
+    for (char& c : table.module_folders.paths[3]) c = 'x';   // ended
+    table.module_folders.sequence = 2;
+    assert(readCodeFsModuleFolders(&table, &folders));
+    assert(folders.count == CodeFsMaxModuleFolders && folders.paths[0][0] == 'a' &&
+           !folders.paths[0][1] && !folders.paths[3][CodeFsModuleFolderCapacity - 1]);
+    table.module_folders.sequence = 3;
+    assert(!readCodeFsModuleFolders(&table, &folders) && folders.count == 0);
+}
+
 int main() {
     testModuleSettings();
+    testModuleFolders();
     table.excluded_donor_object = 0x100000;
     assert(isCodeFsPackageDonor(&table,
                                 reinterpret_cast<void*>(0x100008)));
     assert(!isCodeFsPackageDonor(&table, &first_object));
-    table.excluded_donor_object = 0;
+    releaseCodeFsPackageDonor(&table, &first_object);
+    assert(table.excluded_donor_object == 0x100000);
+    releaseCodeFsPackageDonor(&table, reinterpret_cast<void*>(0x100008));
+    assert(!isCodeFsPackageDonor(&table,
+                                 reinterpret_cast<void*>(0x100008)));
 
     CodeFsBinding* slot = claimCodeFsBinding(&table, &first_object);
     assert(slot);

@@ -38,6 +38,10 @@
 /// waiting for Loader, and Loader for this thread.
 class PluginLauncher {
   public:
+    /// The system program whose policy plugins get (bsdsocket: System Pool,
+    /// cores 0..7, SVC 0x50/0x51). HEN's own allows one core.
+    static constexpr u64 MulticoreProgramId = 0x0400000000000012ull;
+
     struct Request {
         HenPluginName name;
         HenPluginAction action;
@@ -49,6 +53,11 @@ class PluginLauncher {
         /// when the process was not stopped, unless an exit request that
         /// the plugin has not answered still uses it.
         Handle old_control;
+        /// True when LayeredFS's FS handoff broker hook is installed.
+        bool handoff_ready;
+        /// True when LayeredFS is Ready.
+        bool serves_creport;
+        bool creport_setting;
     };
 
     struct Outcome {
@@ -136,22 +145,24 @@ class PluginLauncher {
     Result openProcessManager();
     Result checkExecutable(const char* path);
     Result preparePackage();
-    Result writePackage();
+    bool replacesCreport();
+    Result writePackage(u64 target_program, SignedPolicy& target_policy);
     Result stopOldProcess();
     Result waitForExit(bool* out_refused);
     Result sendExitRequest(u64 process, Handle control, bool takes_control);
     ExitRequestCall** findExitRequest(u64 process);
     void releaseExitRequest(ExitRequestCall** link, Handle* out_control);
     Result startNewProcess();
+    Result startNewProcessOn(bool multicore, bool* out_retry);
     Result startProcess(u64 process);
-    Result launchProcess(u64 program_id, u64* out_process);
+    Result launchProcess(u64 program_id, bool signal_crash, u64* out_process);
     Result parkAndLaunch(GameMemory& memory, GameMount& mount, LaunchCall& call,
                          bool* out_launched);
     Result exchangeCodeMount(GameGate& gate, GameMount& mount, const LaunchCall& call);
     Result startThreadAndHandOff(HandoffCall** call, u64 process);
     static Result adoptPlugin(HandoffCall& call);
     static Result adoptHen(HandoffCall& call);
-    Result handOff(u64 process);
+    Result handOff(u64 process, Handle broker_client, bool* out_adopted);
     bool abandonHandOff(HandoffCall& call, u64 process);
     Result terminate(u64 process);
 
@@ -169,6 +180,7 @@ class PluginLauncher {
     Outcome outcome_ = {};
     // Too large for the thread's stack.
     SignedPolicy policy_ = {};
+    SignedPolicy multicore_policy_ = {};
     char executable_path_[FS_MAX_PATH] = {};
     char package_path_[FS_MAX_PATH] = {};
     char package_name_[FS_MAX_PATH] = {};

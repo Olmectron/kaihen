@@ -18,6 +18,7 @@
 
 #include <cassert>
 #include <cstring>
+#include <string>
 #include <vector>
 
 using namespace LayeredFs;
@@ -69,9 +70,33 @@ constexpr int64_t LoaderSize = 0x12000;
 bool module_exists = true;
 int module_file = 4;
 constexpr int64_t ModuleSize = 0x1000;
+/// The files of the modules' folders on SD, by path: a module's size, or another file's text.
+struct PluginFile {
+    std::string path;
+    int64_t size;
+    std::vector<uint8_t> text;
+};
+std::vector<PluginFile> plugin_files;
+FakeDirectory plugin_directory = {};
+std::vector<CodeFsFileSpec> plugin_listing;
+/// A module whose file is not an NSO.
+constexpr char BrokenModule[] = "/SaltySD/plugins/broken.nso";
 
-/// The native policy, nx-hbloader, the attach module, the loose policy or
-/// the package on SD.
+bool isModulePath(const char* path) {
+    return std::strncmp(path, "/SaltySD/", 9) == 0 || std::strncmp(path, "/kaihen/plugins/", 16) == 0;
+}
+
+std::vector<uint8_t> textBytes(const char* text) {
+    return {text, text + std::strlen(text)};
+}
+
+/// kaiHEN's creport on SD, when present.
+bool creport_exists = true;
+int creport_file = 6;
+constexpr int64_t CreportSize = 0x8000;
+
+/// The native policy, nx-hbloader, the attach module, kaiHEN's creport, the
+/// loose policy or the package on SD.
 uint32_t openFile(void* fs, CodeFsFileOutput* out, const char* path,
                   uint32_t mode) {
     assert(mode == 1);
@@ -90,7 +115,21 @@ uint32_t openFile(void* fs, CodeFsFileOutput* out, const char* path,
         *out->value = &module_file;
         return 0;
     }
+    if (fs == &sd_fs && std::strcmp(path, CreportPath) == 0) {
+        if (!creport_exists) return 0x202;
+        *out->value = &creport_file;
+        return 0;
+    }
     assert(fs == &sd_fs);
+    if (isModulePath(path)) {
+        for (auto& file : plugin_files) {
+            if (file.path == path) {
+                *out->value = &file;
+                return 0;
+            }
+        }
+        return 0x202;
+    }
     if (std::strcmp(path, LoosePolicyPath) == 0) {
         if (loose_policy.empty()) return 0x202;
         *out->value = &loose_policy;
@@ -102,10 +141,21 @@ uint32_t openFile(void* fs, CodeFsFileOutput* out, const char* path,
     return 0;
 }
 
+/// The plugin's file that an open file is, or null.
+const PluginFile* openPlugin(void* file) {
+    for (auto& plugin : plugin_files)
+        if (file == &plugin) return &plugin;
+    return nullptr;
+}
+
 const uint8_t* fileBytes(void* file, size_t* length) {
     if (file == policy) {
         *length = sizeof(policy);
         return policy;
+    }
+    if (const PluginFile* plugin = openPlugin(file)) {
+        *length = plugin->text.size();
+        return plugin->text.data();
     }
     assert(file == &package || file == &loose_policy);
     const auto& bytes = *static_cast<std::vector<uint8_t>*>(file);
@@ -116,6 +166,14 @@ const uint8_t* fileBytes(void* file, size_t* length) {
 uint32_t readFile(void* file, uint64_t* count, int64_t offset,
                   const CodeFsFileBuffer* buffer, int64_t size, uint32_t) {
     assert(offset >= 0 && size >= 0);
+    const PluginFile* plugin = openPlugin(file);
+    if (file == &module_file || (plugin && plugin->text.empty())) {
+        assert(offset == 0 && size == 4);
+        const bool broken = plugin && plugin->path == BrokenModule;
+        std::memcpy(buffer->data, broken ? "NRO0" : "NSO0", 4);
+        *count = 4;
+        return 0;
+    }
     size_t length = 0;
     const uint8_t* bytes = fileBytes(file, &length);
     if (static_cast<uint64_t>(offset) + size > length) return 1;
@@ -133,6 +191,15 @@ uint32_t sizeFile(void* file, int64_t* out) {
         *out = ModuleSize;
         return 0;
     }
+    const PluginFile* plugin = openPlugin(file);
+    if (plugin && plugin->text.empty()) {
+        *out = plugin->size;
+        return 0;
+    }
+    if (file == &creport_file) {
+        *out = CreportSize;
+        return 0;
+    }
     size_t length = 0;
     fileBytes(file, &length);
     *out = length;
@@ -140,7 +207,8 @@ uint32_t sizeFile(void* file, int64_t* out) {
 }
 
 void releaseFile(void* file) {
-    if (file == &loader_file || file == &module_file) return;
+    if (file == &loader_file || file == &module_file || file == &creport_file ||
+        openPlugin(file)) return;
     size_t length = 0;
     fileBytes(file, &length);
 }
@@ -173,8 +241,24 @@ std::vector<uint8_t> buildPackage(const std::vector<CodeFsFileSpec>& members) {
 
 uint32_t openDirectory(void* fs, CodeFsDirectoryOutput* out,
                        const char* path, uint32_t mode) {
-    assert(mode == 3);
     FakeDirectory* directory = nullptr;
+    if (fs == &sd_fs && isModulePath(path)) {
+        // Only files: the games' own folders are not among them.
+        assert(mode == 2);
+        const std::string prefix = std::string(path) + "/";
+        plugin_listing.clear();
+        for (const auto& file : plugin_files) {
+            if (file.path.compare(0, prefix.size(), prefix) == 0 &&
+                file.path.find('/', prefix.size()) == std::string::npos)
+                plugin_listing.push_back({file.path.c_str() + prefix.size(),
+                                          static_cast<uint64_t>(file.size)});
+        }
+        if (plugin_listing.empty()) return 0x202;
+        plugin_directory = {plugin_listing.data(), plugin_listing.size(), 0, true, false};
+        *out->value = &plugin_directory;
+        return 0;
+    }
+    assert(mode == 3);
     if (fs == &native_fs) {
         assert(std::strcmp(path, "/") == 0);
         directory = &native_directory;
@@ -226,7 +310,7 @@ void releaseDirectory(void* object) {
     directory->open = false;
 }
 
-/// kaiHEN's attach module: a 64-bit Switch 2 game gets a view with it even
+/// kaiHEN's attach module: a 64-bit game gets a view with it even
 /// without mods, in the first subsdk slot after the mod's modules.
 void testAttachModule(const CodeFsFileMethods& file_methods,
                       const CodeFsDirectoryMethods& directory_methods,
@@ -244,7 +328,8 @@ void testAttachModule(const CodeFsFileMethods& file_methods,
     const auto* module = findCodeFsViewEntry(workspace.view, workspace.view_count,
                                              "/subsdk0");
     assert(module && module->source == CodeFsSource::Module && module->size == ModuleSize);
-    assert(std::strcmp(workspace.module_path, AttachModulePath) == 0);
+    assert(workspace.module_count == 1 &&
+           std::strcmp(workspace.module_paths[0], AttachModulePath) == 0);
     assert(findCodeFsViewEntry(workspace.view, workspace.view_count, "/main")->source ==
            CodeFsSource::Native);
 
@@ -261,15 +346,22 @@ void testAttachModule(const CodeFsFileMethods& file_methods,
     policy[0xc] = 0;
     result = prepareCodeFsMount(&native_fs, &sd_fs, program_id, file_methods,
                                 directory_methods, &workspace, true);
-    assert(result.status == CodeFsMountStatus::NativeOnly && !workspace.module_path[0]);
+    assert(result.status == CodeFsMountStatus::NativeOnly && !workspace.module_count);
     policy[0xc] = 1;
 
-    // Only Switch 2 games, which run with 04 program IDs.
+    // A Switch 1 game, which runs with its 01 ID, gets it too.
     const uint64_t switch1_id = 0x0100000000016001ull;
     std::memcpy(policy + 0x90, &switch1_id, sizeof(switch1_id));
     result = prepareCodeFsMount(&native_fs, &sd_fs, switch1_id, file_methods,
                                 directory_methods, &workspace, true);
-    assert(result.status == CodeFsMountStatus::NativeOnly);
+    assert(result.status == CodeFsMountStatus::Ready && workspace.view_count == 4);
+    assert(workspace.module_count == 1 &&
+           std::strcmp(workspace.module_paths[0], AttachModulePath) == 0);
+    policy[0xc] = 0;
+    result = prepareCodeFsMount(&native_fs, &sd_fs, switch1_id, file_methods,
+                                directory_methods, &workspace, true);
+    assert(result.status == CodeFsMountStatus::NativeOnly && !workspace.module_count);
+    policy[0xc] = 1;
     std::memcpy(policy + 0x90, &program_id, sizeof(program_id));
 
     // With a mod's module, kaiHEN's takes the next slot.
@@ -284,6 +376,192 @@ void testAttachModule(const CodeFsFileMethods& file_methods,
     assert(mod && mod->source == CodeFsSource::Loose && mod->size == 500);
     module = findCodeFsViewEntry(workspace.view, workspace.view_count, "/subsdk1");
     assert(module && module->source == CodeFsSource::Module);
+}
+
+/// The modules of the folders that plugins asked for: a game gets them after
+/// kaiHEN's, each folder's core.nso first.
+void testPluginModules(const CodeFsFileMethods& file_methods,
+                      const CodeFsDirectoryMethods& directory_methods,
+                      uint64_t program_id) {
+    static CodeFsMountWorkspace workspace;
+    static CodeFsModuleFolders folders = {};
+    loose_folder_exists = false;
+    policy[0xc] = 1;
+    std::memcpy(policy + 0x90, &program_id, sizeof(program_id));
+    const auto prepare = [&](uint64_t id, bool add_module) {
+        std::memcpy(policy + 0x90, &id, sizeof(id));
+        return prepareCodeFsMount(&native_fs, &sd_fs, id, file_methods, directory_methods,
+                                  &workspace, add_module, &folders).status;
+    };
+    const auto isModule = [&](const char* name, uint64_t size, const std::string& path) {
+        const auto* entry = findCodeFsViewEntry(workspace.view, workspace.view_count, name);
+        return entry && entry->source == CodeFsSource::Module && entry->size == size &&
+               workspace.module_paths[entry->source_index] == path;
+    };
+
+    // The core, then plugins/ by name, then the game's own folder. Left out:
+    // hidden files, other files, a file that is not an NSO, another game's
+    // folder, a name that is too long, and SaltyNX's own files.
+    const std::string salty = "/SaltySD/";
+    const std::string long_name(80, 'l');
+    const std::string too_long(200, 't');
+    plugin_files = {
+        {salty + "saltynx_core.elf", 0x9000, {}}, {salty + "core.nso", 0x2000, {}},
+        {salty + "plugins/stats.nso", 0x3000, {}}, {salty + "plugins/._stats.nso", 0x1000, {}},
+        {salty + "plugins/stats.elf", 0x1000, {}}, {BrokenModule, 0x1000, {}},
+        {salty + "plugins/Cheats.NSO", 0x4000, {}}, {salty + "plugins/" + too_long + ".nso", 0x1000, {}},
+        {salty + "plugins/" + long_name + ".nso", 0x5000, {}},
+        {salty + "plugins/0400000000016000/game.nso", 0x6000, {}},
+        {salty + "plugins/0400000000017000/other.nso", 0x1000, {}},
+        {"/kaihen/plugins/quiet/core.nso", 0x1000, {}},
+    };
+    // Without a folder, kaiHEN's module alone.
+    assert(prepare(program_id, true) == CodeFsMountStatus::Ready && workspace.module_count == 1);
+    folders.count = 1;
+    std::strcpy(folders.paths[0], "/SaltySD");
+    assert(prepare(program_id, true) == CodeFsMountStatus::Ready);
+    assert(workspace.module_count == 6 && workspace.view_count == 9);
+    assert(isModule("/subsdk0", ModuleSize, AttachModulePath));
+    assert(isModule("/subsdk1", 0x2000, salty + "core.nso"));
+    assert(isModule("/subsdk2", 0x4000, salty + "plugins/Cheats.NSO"));
+    assert(isModule("/subsdk3", 0x5000, salty + "plugins/" + long_name + ".nso"));
+    assert(isModule("/subsdk4", 0x3000, salty + "plugins/stats.nso"));
+    assert(isModule("/subsdk5", 0x6000, salty + "plugins/0400000000016000/game.nso"));
+
+    // A Switch 1 game gets them too; a second folder's come after.
+    folders.count = 2;
+    std::strcpy(folders.paths[1], "/kaihen/plugins/quiet");
+    assert(prepare(0x0100000000016001ull, true) == CodeFsMountStatus::Ready);
+    assert(workspace.module_count == 6 &&
+           isModule("/subsdk5", 0x1000, "/kaihen/plugins/quiet/core.nso"));
+    folders.count = 1;
+
+    // They load without kaiHEN's module too, but not without the setting or
+    // in a 32-bit game.
+    module_exists = false;
+    assert(prepare(program_id, true) == CodeFsMountStatus::Ready);
+    assert(workspace.module_count == 5 && isModule("/subsdk0", 0x2000, salty + "core.nso"));
+    module_exists = true;
+    assert(prepare(program_id, false) == CodeFsMountStatus::NativeOnly);
+    policy[0xc] = 0;
+    assert(prepare(program_id, true) == CodeFsMountStatus::NativeOnly && !workspace.module_count);
+    policy[0xc] = 1;
+
+    // exceptions.txt: the core alone, or nothing. Longer than one piece, with
+    // notes, Windows line ends and no line end at its end.
+    const auto modulesWith = [&](const std::string& text) {
+        plugin_files.push_back({salty + "exceptions.txt", 0, textBytes(text.c_str())});
+        assert(prepare(program_id, true) == CodeFsMountStatus::Ready);
+        plugin_files.pop_back();
+        return workspace.module_count;
+    };
+    std::string others = "\xEF\xBB\xBF" "0100000000001000 Another\r\nX0100000000002000\r\n# 0400000000016000\r\n";
+    while (others.size() < 3000) others += "X01000000000030FF A game\r\n";
+    assert(modulesWith(others) == 6);
+    assert(modulesWith(others + "0400000000016000 This one") == 2);
+    assert(isModule("/subsdk1", 0x2000, salty + "core.nso"));
+    assert(modulesWith(others + "x0400000000016ABC\n") == 1);
+    assert(modulesWith("0400000000016000\nX0400000000016000\n") == 1);
+    assert(modulesWith("X0400000000016000\n0400000000016000\n") == 1);
+    assert(modulesWith("040000000001600\nXX0400000000016000\n 0400000000016000\n") == 6);
+
+    // More than the free slots: the last ones are left out, and the mod keeps
+    // its own.
+    plugin_files = {{salty + "core.nso", 0x2000, {}}};
+    for (int index = 0; index < 12; index++)
+        plugin_files.push_back({salty + "plugins/plugin" + static_cast<char>('a' + index) + ".nso",
+                                0x1000, {}});
+    const CodeFsFileSpec mod_module[] = {{"subsdk9", 500}};
+    loose_folder_exists = true;
+    loose_files = mod_module;
+    loose_file_count = 1;
+    assert(prepare(program_id, true) == CodeFsMountStatus::Ready);
+    assert(workspace.module_count == 9 && workspace.view_count == 13);
+    assert(findCodeFsViewEntry(workspace.view, workspace.view_count, "/subsdk0")->source ==
+           CodeFsSource::Loose);
+    assert(isModule("/subsdk1", ModuleSize, AttachModulePath));
+    assert(isModule("/subsdk2", 0x2000, salty + "core.nso"));
+    assert(isModule("/subsdk9", 0x1000, salty + "plugins/pluging.nso"));
+    plugin_files.clear();
+}
+
+/// creport is a system program. Its exefs folder is named after its whole
+/// program ID, and its view does not get the attach module.
+void testSystemProgram(const CodeFsFileMethods& file_methods,
+                       const CodeFsDirectoryMethods& directory_methods) {
+    static CodeFsMountWorkspace workspace;
+    const uint64_t creport = 0x0400000000000036ull;
+    const CodeFsFileSpec rtld[] = {{"rtld", 0x3000}};
+    loose_folder_exists = true;
+    patch_folder_exists = false;
+    loose_files = rtld;
+    loose_file_count = 1;
+    package.clear();
+    policy[0xc] = 1;
+    std::memcpy(policy + 0x90, &creport, sizeof(creport));
+
+    const auto result = prepareCodeFsMount(&native_fs, &sd_fs, creport,
+                                           file_methods, directory_methods,
+                                           &workspace, true);
+    assert(result.status == CodeFsMountStatus::Ready);
+    assert(std::strcmp(observed_loose_path,
+                       "/kaihen/contents/0400000000000036/exefs") == 0);
+    assert(workspace.view_count == 4 && !workspace.module_count);
+    const auto* entry = findCodeFsViewEntry(workspace.view, workspace.view_count,
+                                            "/rtld");
+    assert(entry && entry->source == CodeFsSource::Loose && entry->size == 0x3000);
+    assert(!findCodeFsViewEntry(workspace.view, workspace.view_count, "/subsdk0"));
+}
+
+/// kaiHEN's creport: creport's view gets it as its rtld even without mods. A
+/// mod's own rtld takes its place.
+void testCreport(const CodeFsFileMethods& file_methods,
+                 const CodeFsDirectoryMethods& directory_methods) {
+    static CodeFsMountWorkspace workspace;
+    loose_folder_exists = false;
+    patch_folder_exists = false;
+    package.clear();
+    std::memcpy(policy + 0x90, &CreportProgramId, sizeof(CreportProgramId));
+
+    auto result = prepareCodeFsMount(&native_fs, &sd_fs, CreportProgramId,
+                                     file_methods, directory_methods,
+                                     &workspace, false, nullptr, true);
+    assert(result.status == CodeFsMountStatus::Ready && workspace.view_count == 4);
+    const auto* rtld = findCodeFsViewEntry(workspace.view, workspace.view_count,
+                                           "/rtld");
+    assert(rtld && rtld->source == CodeFsSource::Module &&
+           rtld->size == CreportSize);
+    assert(std::strcmp(workspace.module_paths[0], CreportPath) == 0);
+
+    const CodeFsFileSpec mod_rtld[] = {{"rtld", 0x3000}};
+    loose_folder_exists = true;
+    loose_files = mod_rtld;
+    loose_file_count = 1;
+    result = prepareCodeFsMount(&native_fs, &sd_fs, CreportProgramId,
+                                file_methods, directory_methods, &workspace,
+                                false, nullptr, true);
+    assert(result.status == CodeFsMountStatus::Ready && workspace.view_count == 4);
+    rtld = findCodeFsViewEntry(workspace.view, workspace.view_count, "/rtld");
+    assert(rtld && rtld->source == CodeFsSource::Loose && !workspace.module_count);
+
+    // Without the setting or the file, creport keeps its native CodeFS.
+    // Another system program never gets kaiHEN's creport.
+    loose_folder_exists = false;
+    result = prepareCodeFsMount(&native_fs, &sd_fs, CreportProgramId,
+                                file_methods, directory_methods, &workspace,
+                                false, nullptr, false);
+    assert(result.status == CodeFsMountStatus::NativeOnly);
+    creport_exists = false;
+    result = prepareCodeFsMount(&native_fs, &sd_fs, CreportProgramId,
+                                file_methods, directory_methods, &workspace,
+                                false, nullptr, true);
+    assert(result.status == CodeFsMountStatus::NativeOnly);
+    creport_exists = true;
+    const uint64_t applet = 0x010000000000100dull;
+    std::memcpy(policy + 0x90, &applet, sizeof(applet));
+    result = prepareCodeFsMount(&native_fs, &sd_fs, applet, file_methods,
+                                directory_methods, &workspace, false, nullptr, true);
+    assert(result.status == CodeFsMountStatus::NativeOnly);
 }
 
 } // namespace
@@ -445,15 +723,6 @@ int main() {
 
     patch_folder_exists = false;
     loose_folder_exists = true;
-    // A system program's policy keeps the native CodeFS.
-    const uint64_t system_id = 0x010000000000100dull;
-    std::memcpy(policy + 0x90, &system_id, sizeof(system_id));
-    result = prepareCodeFsMount(&native_fs, &sd_fs, program_id, file_methods,
-                                directory_methods, &workspace);
-    assert(result.status == CodeFsMountStatus::NativeOnly);
-    assert(result.identity_status == CodeFsIdentityStatus::UnsupportedProgram);
-    assert(workspace.view_count == 0);
-
     const uint64_t other_native_id = 0x0400000000017001ull;
     std::memcpy(policy + 0x90, &other_native_id, sizeof(other_native_id));
     result = prepareCodeFsMount(&native_fs, &sd_fs, program_id, file_methods,
@@ -514,4 +783,7 @@ int main() {
            CodeFsIdentityStatus::RequestedProgramMismatch);
 
     testAttachModule(file_methods, directory_methods, program_id);
+    testPluginModules(file_methods, directory_methods, program_id);
+    testSystemProgram(file_methods, directory_methods);
+    testCreport(file_methods, directory_methods);
 }

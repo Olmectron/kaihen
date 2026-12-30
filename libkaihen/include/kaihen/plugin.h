@@ -1,27 +1,30 @@
 /* SPDX-License-Identifier: ISC
  * Copyright 2026 kaiHEN contributors
  *
- * Startup for an kaiHEN plugin: a native program (NSO) that the bootstrap
- * starts as its own process before HEN.
+ * Startup for an kaiHEN plugin: a native program (NSO) that HEN starts as
+ * its own process once kaiHEN's startup is over (older builds: the bootstrap,
+ * during startup).
  *
- * At startup, the bootstrap reads every /kaihen/plugins/<name>.nso on the
- * SD card, packages it with the migration program's policy, and starts it.
+ * HEN reads every /kaihen/plugins/<name>/<name>.nso on the SD card, packages
+ * it with the migration program's policy, and starts it, as it does after a
+ * HEN reload. An optional toolbox.json in the folder sets load_priority, and
+ * flags/manual.flag keeps the plugin from starting at boot (../PLUGINS.md).
  * Then it hands the plugin an initialized SM session and the FS root through
  * a temporary mig:usr service. pluginRuntimeInitialize() receives those
  * handles and installs them as libounce service overrides, so that
  * smGetService() works afterwards. Plugins that need FS call fsInitialize()
- * and fsExit() themselves; plugins without FS work need no FS sessions.
+ * and fsExit() themselves, and may do so at once; plugins without FS work
+ * need no FS sessions.
  * The runtime defaults __nx_fs_num_sessions to 1. A plugin may define a
  * strong value before linking to select a larger pool.
  *
- * The bootstrap waits up to 5 seconds for the ready event that
+ * HEN waits up to 5 seconds for the ready event that
  * pluginRuntimeInitialize() returns. Signal the event (svcSignalEvent) once
  * the plugin's own setup is done. A plugin that is not ready in time keeps
- * running, but HEN does not list its service. The bootstrap skips a plugin
- * whose file name is too long or whose package it cannot write. It stops
- * startup, without HEN, when starting a plugin process or handing it the
- * services fails. /kaihen/plugin-status.txt says what happened to each
- * plugin.
+ * running, but HEN does not list its service. A plugin whose folder name is
+ * too long, whose .nso is incomplete, whose package cannot be written, or
+ * whose process the system refuses to create is skipped, and the next one
+ * starts. /kaihen/plugin-status.txt says what happened to each plugin.
  *
  * A plugin has no services before pluginRuntimeInitialize(), so it replaces
  * libounce's application setup and sets a heap of its own:
@@ -139,12 +142,37 @@ Result pluginServiceStart(PluginService* service, Handle control_session,
 Result pluginServiceAcceptExit(PluginService* service, Handle* out_event);
 
 /**
+ * @brief The running application's program ID, as HEN last reported it: 0 for
+ *        the Home Menu, and until HEN reports one.
+ * @note Returns at once and needs no session, since HEN sends the value on
+ *       the plugin's control session.
+ */
+u64 pluginRunningApplication(void);
+
+/**
  * @brief Stops the threads and closes the client sessions. The borrowed
  *        control session stays open.
  * @return The first failure of the worker or control thread, or 0. HEN
  *         closing the control session is not a failure.
  */
 Result pluginServiceStop(PluginService* service);
+
+/// Default worker stack size used by pluginRunWithStack when stack_size is 0.
+#define KAIHEN_PLUGIN_DEFAULT_STACK_SIZE 0x10000
+
+/**
+ * @brief Runs `entry(context)` on a stack of at least `stack_size` bytes
+ *        (or KAIHEN_PLUGIN_DEFAULT_STACK_SIZE when `stack_size` is zero).
+ * @details Plugins start on the 8 KiB main thread stack of the
+ *        bsdsocket program, which gives them all cores. Calling this from
+ *        main() runs `entry` directly when the current stack is already large
+ *        enough, and otherwise runs it on a dedicated thread with the
+ *        requested stack size and the current thread's priority.
+ * @return The return value of `entry`, or a nonzero Result if thread creation
+ *         fails.
+ */
+int pluginRunWithStack(int (*entry)(void* context), void* context,
+                       size_t stack_size);
 
 /// Closes the services and the handles from the bootstrap.
 void pluginRuntimeExit(void);

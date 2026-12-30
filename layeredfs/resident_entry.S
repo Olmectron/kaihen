@@ -113,6 +113,64 @@ layeredfsOpenIndexedContinuation: .quad 0
 layeredfsRetireContinuation: .quad 0
 #endif
 
+#if defined(LAYEREDFS_BUILTIN)
+/* IFileSystemProxy::ProcessMessage(this=x0, processor=x1, in_span=x2).
+ * Non-broker commands branch directly to the native continuation with no
+ * stack or atomic overhead. Broker commands (0x4b480001..0x4b480003) sign
+ * LR, account for active_entries during HEN reload quiescence, and run
+ * layeredfsHandleHandoffMessage.
+ */
+.section .text.layeredfs_handoff_entry, "ax", %progbits
+.balign 4
+.global layeredfsHandoffProcessMessageEntry
+.type layeredfsHandoffProcessMessageEntry, %function
+layeredfsHandoffProcessMessageEntry:
+    bti jc
+    cbz x2, 1f
+    ldp x9, x10, [x2]
+    cbz x9, 1f
+    cmp x10, #0x10
+    b.lo 1f
+    ldr w10, [x9]
+    mov w11, #0x4653
+    movk w11, #0x4943, lsl #16
+    cmp w10, w11
+    b.ne 1f
+    ldr w10, [x9, #8]
+    mov w11, #0x0001
+    movk w11, #0x4b48, lsl #16
+    sub w10, w10, w11
+    cmp w10, #3
+    b.lo 2f
+1:  ldr x16, layeredfsHandoffOriginal
+    br x16
+2:  pacibsp
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    resident_enter
+    bl layeredfsHandleHandoffMessage
+    resident_leave
+    ldp x29, x30, [sp], #16
+    retab
+.size layeredfsHandoffProcessMessageEntry, . - layeredfsHandoffProcessMessageEntry
+
+.section .text.layeredfs_close_handle, "ax", %progbits
+.balign 4
+.global layeredfsCloseHandle
+.hidden layeredfsCloseHandle
+.type layeredfsCloseHandle, %function
+layeredfsCloseHandle:
+    bti c
+    svc #0x16
+    ret
+.size layeredfsCloseHandle, . - layeredfsCloseHandle
+
+.section .data.layeredfs_handoff, "aw", %progbits
+.balign 8
+.global layeredfsHandoffOriginal
+layeredfsHandoffOriginal: .quad 0
+#endif
+
 /* Freestanding FS-resident equivalent of libounce-nx's svcSetHeapSize
  * wrapper. The resident cannot link the external libounce runtime.
  * This entry is used only by the isolated heap experiment.

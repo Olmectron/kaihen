@@ -317,6 +317,13 @@ NX_INLINE Result henGetPluginActionStatus(Service* s, HenPluginActionStatus* out
     return serviceDispatchOut(s, HenHomebrewCommand_GetPluginActionStatus, *out);
 }
 
+/// Adds the modules in a folder of the SD card, core.nso and plugins/, to the
+/// games that start while the session is open. The plugin keeps the session
+/// open for as long as it runs. Protocol version 15.
+NX_INLINE Result henAddGameModules(Service* s, const HenGameModuleFolder* folder) {
+    return serviceDispatchIn(s, HenHomebrewCommand_AddGameModules, *folder);
+}
+
 /// Gets the name of a running plugin. NotFound ends the list.
 NX_INLINE Result henGetRunningPluginName(Service* s, u32 index, HenPluginName* out_name) {
     return serviceDispatchInOut(s, HenHomebrewCommand_GetRunningPluginName, index, *out_name);

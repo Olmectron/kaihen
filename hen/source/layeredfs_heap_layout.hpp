@@ -42,7 +42,7 @@ namespace LayeredFsHeapLayout {
 
 inline constexpr u64 HeapExpansion = LayeredFs::FsHeapExpansion;
 /// The resident's code pages: BUILTIN_CODE_SIZE in ../../layeredfs/Makefile.
-inline constexpr u64 BuiltinCodeSize = 0x8000;
+inline constexpr u64 BuiltinCodeSize = 0x9000;
 inline constexpr u64 DataOffset = BuiltinCodeSize;
 inline constexpr u64 StorageBindingsOffset = BuiltinCodeSize + 0x2000;
 inline constexpr u64 CodeFsBindingsOffset = StorageBindingsOffset + 0x1000;
@@ -63,7 +63,13 @@ inline constexpr u64 UsbMappingGap = 0x10000;
 static_assert(VersionStartOffset < VersionEndOffset);
 
 /// The resident root's offset within the page at DataOffset.
-inline constexpr u64 VersionRootOffset = 0xf60;
+/// (nx2 fork) kaiHEN's is 0xf60. The root holds kaiHEN's words and the
+/// fork's (resident_adapter.hpp), 0x98 bytes together, and ends before the
+/// probe's words at 0xfe0: it starts 0x20 lower. Only HEN knows this offset
+/// (the resident is given the root's address), and the page's start holds
+/// the forwarding-only context alone, far smaller.
+inline constexpr u64 VersionRootOffset = 0xf40;
+inline constexpr u64 VersionRootEnd = 0xfe0;
 
 static_assert(sizeof(LayeredFs::StorageBindingTable) <=
               CodeFsBindingsOffset - StorageBindingsOffset);

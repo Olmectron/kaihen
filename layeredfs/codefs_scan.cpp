@@ -44,7 +44,7 @@ CodeFsScanResult scanCodeFsDirectory(void* filesystem, const char* path,
                                      const CodeFsDirectoryMethods& methods,
                                      CodeFsDirectoryEntry* scratch,
                                      CodeFsScannedFile* files, size_t capacity,
-                                     size_t* out_count) {
+                                     size_t* out_count, bool skip_directories) {
     if (!filesystem || !path || !methods.open || !methods.read ||
         !methods.release || !scratch || (!files && capacity) || !out_count) {
         return {CodeFsScanStatus::InvalidInput, 0};
@@ -52,8 +52,10 @@ CodeFsScanResult scanCodeFsDirectory(void* filesystem, const char* path,
 
     void* directory = nullptr;
     CodeFsDirectoryOutput output = {&directory};
-    // Open files and directories, then reject a nested directory explicitly.
-    const uint32_t open_result = methods.open(filesystem, &output, path, 3);
+    // Open files and directories, then reject a nested directory explicitly;
+    // FS leaves the directories out when only files are asked for.
+    const uint32_t open_result = methods.open(filesystem, &output, path,
+                                              skip_directories ? 2 : 3);
     if (open_result || !directory) {
         if (directory) {
             methods.release(directory);

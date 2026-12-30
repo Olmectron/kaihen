@@ -7,6 +7,11 @@
 #   sh release/notes.sh VERSION ZIP PACKAGES
 set -eu
 
+# GNU sha256sum, or shasum on macOS
+sha256() {
+	if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi
+}
+
 version="${1:?usage: notes.sh VERSION ZIP PACKAGES}"
 zip="${2:?usage: notes.sh VERSION ZIP PACKAGES}"
 packages="${3:?usage: notes.sh VERSION ZIP PACKAGES}"
@@ -45,15 +50,16 @@ kaiHEN-$version.zip layout:
 - \`sdcard/\`: copy its contents to the SD card's root. The acquisition tool copies this folder for you.
   - \`hbmenu.nro\`
   - \`kaihen/bin/ro/main\` (RO, which the acquisition tool also reads itself), \`kaihen/bin/hen/main\` (kaiHEN) and \`kaihen/bin/game/main\` (nx-hbloader)
-  - \`kaihen/bootstrap.bin\`: the native bootstrap. Civ-Autoloader reads it from the card, and the acquisition tool reads it from this folder.
+  - \`kaihen/bootstrap.bin\`: the native bootstrap, for loaders that read it from the card (Civ-Autoloader).
   - \`kaihen/lib/\`: the shared libraries of dynamically linked programs: \`libounce.so.1\`, \`libstdc++.so.6\`, Vulkan (\`libouncevk.so.1\`), OpenGL (\`libouncevk-gl.so.1\`), and \`libvulkan.so.1\`, \`libEGL.so.1\`, \`libGLESv2.so.2\` and \`libGL.so.1\` for programs that load those names. nx-hbloader looks for a program's libraries in the program's folder and then in \`sdmc:/kaihen/lib\`.
   - \`kaihen/system.json\`: the libraries of \`kaihen/lib\` with their versions and SHA-256
   - \`switch/ounceshell/ounceshell.nro\`: OunceShell, in the folder that holds its settings. Releases up to 20261127 had it at \`switch/ounceshell.nro\`; the acquisition tool deletes that file.
+- \`bootstrap.bin\`: the same bootstrap; the acquisition tool reads it itself.
 - \`licenses/\`: the licenses of everything above
 
 Built with \`docker build --build-arg RELEASE=1 --output out .\` at this tag, in ounce-devkit's image with $devkit from the [ounce] repository.
 
-\`libkaihen-$version-1-any.pkg.tar.zst\`: libkaihen (\`kaihen.h\`, \`-lkaihen\`, \`-lkaihen_plugin\`) for devkitPro's pacman, built with \`packaging/Dockerfile\`. It is also in the [ounce] repository at https://pkg.ouncebrew.org.
+\`libkaihen-*.pkg.tar.zst\`: libkaihen (\`kaihen.h\`, \`-lkaihen\`, \`-lkaihen_plugin\`) for devkitPro's pacman, built with \`packaging/Dockerfile\`. It is also in the [ounce] repository at https://pkg.ouncebrew.org.
 
 ## Source
 
@@ -65,5 +71,5 @@ Built with \`docker build --build-arg RELEASE=1 --output out .\` at this tag, in
 - $devkit: the packages of [ouncebrew/libounce](https://github.com/ouncebrew/libounce), [ouncebrew/ouncevk](https://github.com/ouncebrew/ouncevk) and this repository's releases of those versions.
 - The devkitPro portlibs linked into hbmenu and OunceShell, from devkitPro's packages: libconfig 1.7.2, freetype 2.13.3, harfbuzz 10.0.1, libjpeg-turbo 2.1.2, libpng 1.6.48, bzip2 1.0.8, zlib 1.3.1, physfs 3.2.0, SDL2 2.28.5, SDL2_ttf 2.22.0, SDL2_image 2.0.4, libwebp 1.0.2, libarchive 3.7.2, expat 2.2.5, lz4 1.9.3, zstd 1.5.7, liblzma 5.8.2, libvorbis 1.3.7, libogg 1.3.4, Oniguruma 6.9.2.
 
-SHA-256: $(sha256sum "$zip" | cut -d' ' -f1)
+SHA-256: $(sha256 "$zip" | cut -d' ' -f1)
 NOTES

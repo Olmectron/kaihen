@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: ISC
 #
 # Pushing a version tag builds kaiHEN-VERSION.zip and libkaihen's pacman
-# package and publishes them as that tag's GitHub release. The tag is the version (20261118, or 20261118.1 for
-# another release on the same day); the annotated tag's message begins the
-# release notes, and release/notes.sh adds the layout, sources and SHA-256:
-#   git tag -a 20261118 && git push origin 20261118
+# package and publishes them as that tag's GitHub release. The tag is kaiHEN's
+# version; the annotated tag's message begins the release notes, and
+# release/notes.sh adds the layout, sources and SHA-256:
+#   git tag -a 1.0.0 && git push origin 1.0.0
 # Running the workflow by hand builds them without publishing them.
 name: Release
 
 on:
   push:
-    tags: ['[0-9]*']
+    tags: ['[0-9]+.[0-9]+.[0-9]+']
   workflow_dispatch:
 
 permissions:
@@ -33,23 +33,20 @@ jobs:
           docker run --rm ounce-devkit dkp-pacman -Q libounce ouncevk libkaihen > devkit-packages.txt
           cat devkit-packages.txt
 
-      # A test build by hand is versioned with the date.
+      # A test build by hand has the version "dev".
       - name: Build kaiHEN.zip
         run: |
           version="$GITHUB_REF_NAME"
           if [ "$GITHUB_EVENT_NAME" != push ]; then
-              version=$(date +%Y%m%d)
+              version=dev
           fi
           docker build --build-arg RELEASE=1 --build-arg DEVKIT_IMAGE=ounce-devkit \
               --build-arg VERSION="$version" --output type=local,dest=out .
 
-      # A test build by hand is versioned with the date.
+      # libkaihen is versioned with the date.
       - name: Build libkaihen's package
         run: |
-          version="$GITHUB_REF_NAME"
-          if [ "$GITHUB_EVENT_NAME" != push ]; then
-              version=$(date +%Y%m%d)
-          fi
+          version=$(date +%Y%m%d)
           docker build -f packaging/Dockerfile --build-arg VERSION="$version" \
               --build-arg SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)" \
               --output type=local,dest=package .

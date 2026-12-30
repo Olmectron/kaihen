@@ -49,6 +49,8 @@ constexpr Result FsPathNotFound = MAKERESULT(2, 1); // FS: path not found
 constexpr u64 OverlayExitPollNs = 250000000ull;
 constexpr u32 ReloadRetireAttempts = 5;
 constexpr u64 ReloadRetryNs = 100000000ull;
+/// How long after a failure the module folders are written again.
+constexpr u64 ModuleFoldersRetryNs = 1000000000ull;
 constexpr Result ProcessNotFound = MAKERESULT(15, 1);
 constexpr Result OverlayRetireBusy =
     MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
@@ -102,6 +104,7 @@ void LayeredFsController::setConfig(const KaihenConfig& config) {
     enabled_ = config.layeredfs_enabled;
     module_settings_ = {};
     module_settings_.attach = config.modules_attach;
+    module_settings_.creport = config.modules_creport;
     static_assert(KaihenMaxGameSections <= LayeredFs::CodeFsModuleOverrideCapacity);
     for (size_t index = 0; index < config.game_count; index++) {
         const KaihenGameSettings& game = config.games[index];
@@ -134,12 +137,67 @@ Result LayeredFsController::publishModuleSettings(u64 binding_table) {
     return R_FAILED(result) ? result : restore;
 }
 
+void LayeredFsController::setModuleFolders(const HenGameModuleFolder* folders, u32 count) {
+    static_assert(HEN_MAX_GAME_MODULE_FOLDERS == LayeredFs::CodeFsMaxModuleFolders);
+    static_assert(sizeof(HenGameModuleFolder::path) == LayeredFs::CodeFsModuleFolderCapacity);
+    module_folders_ = {};
+    module_folders_.count = count;
+    for (u32 index = 0; index < count; index++)
+        __builtin_memcpy(module_folders_.paths[index], folders[index].path,
+                         sizeof(folders[index].path));
+    module_folders_changed_ = true;
+    module_folders_next_ = 0;
+}
+
+/// Writes the module folders into the resident's CodeFS binding table. FS may
+/// be reading them for a game that starts, so the sequence number is odd
+/// meanwhile (readCodeFsModuleFolders).
+Result LayeredFsController::publishModuleFolders(u64 binding_table) {
+    const u64 address = binding_table +
+        offsetof(LayeredFs::CodeFsBindingTable, module_folders);
+    constexpr size_t Contents = offsetof(LayeredFs::CodeFsModuleFolders, count);
+    const ounce::RetainedMemoryConfig& memory = game_.memoryChannel();
+    LayeredFsHeapChannel channel(memory.storage, memory.pointer_offset,
+                                 memory.data_offset);
+    R_TRY(channel.begin());
+    const u32 writing = module_folders_sequence_ | 1;
+    Result result = channel.write(address, &writing, sizeof(writing));
+    if (R_SUCCEEDED(result))
+        result = channel.write(address + Contents, &module_folders_.count,
+                               sizeof(module_folders_) - Contents);
+    const u32 written = writing + 1;
+    if (R_SUCCEEDED(result))
+        result = channel.write(address, &written, sizeof(written));
+    if (R_SUCCEEDED(result)) module_folders_sequence_ = written;
+    const Result restore = channel.restore();
+    if (R_FAILED(restore)) {
+        // FS's own pointer is not back in place.
+        status_.phase = HenLayeredFsPhase_Unsafe;
+        writeStatusFile();
+        return restore;
+    }
+    return result;
+}
+
+/// Publishes a change of the module folders once LayeredFS is Ready. While
+/// game arming holds Loader, a game is starting: the change is for the next.
+void LayeredFsController::stepModuleFolders() {
+    if (!module_folders_changed_ || status_.phase != HenLayeredFsPhase_Ready ||
+        game_.holdsLoader() || armGetSystemTick() < module_folders_next_)
+        return;
+    if (R_SUCCEEDED(publishModuleFolders(status_.codefs_binding_table)))
+        module_folders_changed_ = false;
+    else
+        module_folders_next_ = armGetSystemTick() + armNsToTicks(ModuleFoldersRetryNs);
+}
+
 void LayeredFsController::setServiceManager(Handle sm_session) {
     sm_session_ = sm_session;
 }
 
 bool LayeredFsController::step() {
     retireExitedOverlay();
+    stepModuleFolders();
     if (status_.phase == HenLayeredFsPhase_Ready ||
         application_hook_.active()) {
         stepApplicationLaunch();
@@ -163,6 +221,11 @@ bool LayeredFsController::settled() const {
         status_.phase == HenLayeredFsPhase_Unsafe ||
         status_.phase == HenLayeredFsPhase_Disabled ||
         R_FAILED(status_.result);
+}
+
+bool LayeredFsController::handoffReady() const {
+    return status_.phase == HenLayeredFsPhase_Ready && installation_ &&
+        installation_->handoffReady();
 }
 
 void LayeredFsController::retireViews() {
@@ -713,6 +776,10 @@ void LayeredFsController::stepInstallation() {
         result = launch_watchdog_.start();
         if (R_SUCCEEDED(result))
             result = publishModuleSettings(
+                installation_->plan()->codefs_binding_table);
+        // An earlier HEN's list may still be there.
+        if (R_SUCCEEDED(result))
+            result = publishModuleFolders(
                 installation_->plan()->codefs_binding_table);
         if (R_SUCCEEDED(result))
             result = installation_->activateForwarding();

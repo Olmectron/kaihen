@@ -50,6 +50,10 @@ class LayeredFsController {
     /// attach settings that installation gives the resident. Set before
     /// installation starts.
     void setConfig(const KaihenConfig& config);
+    /// The folders whose modules games get from now on
+    /// (HenHomebrewCommand_AddGameModules). At any time: step() gives them to
+    /// the resident once it is Ready.
+    void setModuleFolders(const HenGameModuleFolder* folders, u32 count);
     /// FS's SM session, once the bootstrap has given it to HEN. Installation
     /// waits for it; services are opened through the SM proxy.
     void setServiceManager(Handle sm_session);
@@ -69,6 +73,11 @@ class LayeredFsController {
     void setCarry(const HenLayeredFsCarry& carry) { carry_ = carry; }
     /// True once LayeredFS is installed, switched off, or has failed.
     bool settled() const;
+    /// True when LayeredFS is Ready and its FS handoff broker hook is live
+    /// for multi-core plugins.
+    bool handoffReady() const;
+    bool servesCode() const { return status_.phase == HenLayeredFsPhase_Ready; }
+    bool creportSetting() const { return module_settings_.creport != 0; }
     /// True when a HEN reload may take LayeredFS out of FS.
     bool canRemove() const { return canPause() && settled(); }
     /// Withdraws the last game's view, for a HEN reload. An application that
@@ -107,6 +116,10 @@ class LayeredFsController {
     void failInstallation(Result result);
     Result publishModuleSettings(u64 binding_table);
 
+    // The plugins' modules for games
+    Result publishModuleFolders(u64 binding_table);
+    void stepModuleFolders();
+
     // Status
     void disable(HenLayeredFsDisabledReason reason, Result result);
     void checkHealth();
@@ -124,6 +137,10 @@ class LayeredFsController {
     bool enabled_ = true;
     HenLayeredFsCarry carry_ = {};
     LayeredFs::CodeFsModuleSettings module_settings_ = {};
+    LayeredFs::CodeFsModuleFolders module_folders_ = {};
+    u32 module_folders_sequence_ = 0; ///< The resident's, even.
+    bool module_folders_changed_ = false;
+    u64 module_folders_next_ = 0; ///< Tick from which a failed write is tried again.
     u64 last_prepared_process_ = 0;
     u64 overlay_process_id_ = 0;
     u64 next_overlay_exit_check_ = 0;

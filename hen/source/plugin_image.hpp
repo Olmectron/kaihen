@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstring>
 #include <switch/types.h>
+#include "../../common/plugin_toolbox.hpp"
 
 namespace ounce {
 
@@ -48,6 +49,117 @@ inline bool samePluginName(const char* a, const char* b) {
         b++;
     }
     return lower(*a) == lower(*b);
+}
+
+/// Whether a HenGameModuleFolder's path is one that LayeredFS can use:
+/// absolute, terminated, without a slash at its end or an empty, "." or ".."
+/// part.
+template <size_t Size>
+bool isGameModuleFolder(const char (&path)[Size]) {
+    const size_t length = strnlen(path, sizeof(path));
+    if (length < 2 || length == sizeof(path) || path[0] != '/' || path[length - 1] == '/')
+        return false;
+    for (size_t index = 0; index < length; index++) {
+        const char c = path[index];
+        if (static_cast<unsigned char>(c) < 0x20 || c == ':' || c == '\\') return false;
+        if (c != '/') continue;
+        const char* const part = path + index + 1;
+        const size_t part_length = std::strcspn(part, "/");
+        if (!part_length || (part[0] == '.' && (part_length == 1 ||
+                                                (part_length == 2 && part[1] == '.'))))
+            return false;
+    }
+    return true;
+}
+
+/// Case-insensitive comparison, matching the SD card's file system. Used to
+/// order plugins that share a load_priority.
+inline int comparePluginNames(const char* a, const char* b) {
+    const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? char(c - 'A' + 'a') : c; };
+    while (*a && lower(*a) == lower(*b)) {
+        a++;
+        b++;
+    }
+    return static_cast<unsigned char>(lower(*a)) - static_cast<unsigned char>(lower(*b));
+}
+
+//-----------------------------------------------------------------------------
+// Plugin folders: /kaihen/plugins/<name>/<name>.nso
+//-----------------------------------------------------------------------------
+
+/// Plugin name buffer size including the NUL. Equals HEN_PLUGIN_NAME_SIZE.
+constexpr size_t PluginNameSize = 64;
+
+/// Entries the loader skips without opening: hidden files and folders
+/// (macOS "._name", ".DS_Store") and the "__MACOSX" folder from macOS zips.
+inline bool isHiddenPluginEntry(const char* name) {
+    return name[0] == '.' || samePluginName(name, "__MACOSX");
+}
+
+/// Length of <name> in "<name>.nso" (extension matched case-insensitively),
+/// or 0 if the name does not end in .nso.
+inline size_t nsoStemLength(const char* name) {
+    const size_t length = std::strlen(name);
+    if (length <= 4) return 0;
+    const char* suffix = name + length - 4;
+    return samePluginName(suffix, ".nso") ? length - 4 : 0;
+}
+
+/// Writes "<prefix>/kaihen/plugins/<name>/<name><extension>". Returns false,
+/// with out set to an empty string, if the path does not fit.
+inline bool pluginFilePath(char* out, size_t capacity, const char* prefix, const char* name,
+                           const char* extension) {
+    const char* const parts[] = {prefix, "/kaihen/plugins/", name, "/", name, extension};
+    size_t length = 0;
+    for (const char* part : parts) {
+        const size_t size = std::strlen(part);
+        if (length + size >= capacity) {
+            if (capacity) out[0] = '\0';
+            return false;
+        }
+        std::memcpy(out + length, part, size);
+        length += size;
+    }
+    out[length] = '\0';
+    return true;
+}
+
+/// Whether a plugin folder is started, and if not, why.
+enum PluginFolderState : u8 {
+    PluginFolderState_Start,        ///< Started at boot and by a HEN reload.
+    PluginFolderState_Manual,       ///< The folder has flags/manual.flag: started only by hand.
+    PluginFolderState_NoExecutable, ///< The folder has no <name>.nso.
+    PluginFolderState_BadExecutable, ///< <name>.nso is incomplete or not an NSO.
+    PluginFolderState_NameTooLong,  ///< The name has PluginNameSize characters or more.
+};
+
+struct PluginFolder {
+    /// Truncated to PluginNameSize - 1 characters for NameTooLong.
+    char name[PluginNameSize];
+    s32 load_priority;
+    PluginFolderState state;
+};
+
+/// Start order: plugins to start first, then by load_priority, then by name.
+inline bool startsBefore(const PluginFolder& a, const PluginFolder& b) {
+    const bool a_starts = a.state == PluginFolderState_Start;
+    const bool b_starts = b.state == PluginFolderState_Start;
+    if (a_starts != b_starts) return a_starts;
+    if (a.load_priority != b.load_priority) return a.load_priority < b.load_priority;
+    return comparePluginNames(a.name, b.name) < 0;
+}
+
+/// Inserts into a list kept in start order. When the list is full, the entry
+/// that would start last is dropped.
+inline void insertPluginFolder(PluginFolder* list, u32* count, u32 capacity,
+                               const PluginFolder& folder) {
+    u32 at = *count;
+    while (at && startsBefore(folder, list[at - 1])) at--;
+    if (at >= capacity) return;
+    u32 last = *count < capacity ? *count : capacity - 1;
+    for (; last > at; last--) list[last] = list[last - 1];
+    list[at] = folder;
+    if (*count < capacity) (*count)++;
 }
 
 /// As many plugins as the bootstrap lists in plugin-status.txt, and the size

@@ -187,6 +187,29 @@ bool codeFsAttachesModule(const CodeFsBindingTable* table, uint64_t program_id) 
     return settings.attach != 0;
 }
 
+bool readCodeFsModuleFolders(const CodeFsBindingTable* table, CodeFsModuleFolders* out) {
+    constexpr uint32_t Attempts = 16;
+    const CodeFsModuleFolders& folders = table->module_folders;
+    for (uint32_t attempt = 0; attempt < Attempts; attempt++) {
+        const uint32_t sequence = __atomic_load_n(&folders.sequence, __ATOMIC_ACQUIRE);
+        if (sequence & 1) continue;
+        const uint32_t count = __atomic_load_n(&folders.count, __ATOMIC_RELAXED);
+        for (size_t index = 0; index < CodeFsMaxModuleFolders; index++) {
+            for (size_t at = 0; at < CodeFsModuleFolderCapacity; at++)
+                out->paths[index][at] = __atomic_load_n(&folders.paths[index][at], __ATOMIC_RELAXED);
+            out->paths[index][CodeFsModuleFolderCapacity - 1] = '\0';
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&folders.sequence, __ATOMIC_RELAXED) != sequence) continue;
+        out->sequence = sequence;
+        out->count = count < CodeFsMaxModuleFolders
+            ? count : static_cast<uint32_t>(CodeFsMaxModuleFolders);
+        return true;
+    }
+    out->count = 0;
+    return false;
+}
+
 bool isCodeFsPackageDonor(const CodeFsBindingTable* table,
                           const void* filesystem_interface) {
     if (!table || !filesystem_interface) return false;
@@ -194,6 +217,12 @@ bool isCodeFsPackageDonor(const CodeFsBindingTable* table,
                                            __ATOMIC_ACQUIRE);
     return donor != 0 &&
            reinterpret_cast<uint64_t>(filesystem_interface) == donor + 8;
+}
+
+void releaseCodeFsPackageDonor(CodeFsBindingTable* table,
+                               const void* filesystem_interface) {
+    if (!isCodeFsPackageDonor(table, filesystem_interface)) return;
+    __atomic_store_n(&table->excluded_donor_object, 0, __ATOMIC_RELEASE);
 }
 
 bool claimCodeFsDirectory(CodeFsBindingTable* table, void* directory,

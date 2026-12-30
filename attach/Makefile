@@ -7,7 +7,8 @@ LIBOUNCE ?= $(DEVKITPRO)/libounce
 include $(LIBOUNCE)/switch2_cpu.mk
 PREFIX := $(DEVKITPRO)/devkitA64/bin/aarch64-none-elf-
 OUT := build
-ARCH := $(SWITCH2_CPU) -mtp=soft -fPIC
+# -ffixed-x18: x18 is the platform's register (as kaiHEN's hbloader keeps it).
+ARCH := $(SWITCH2_CPU) -mtp=soft -fPIC -ffixed-x18
 CFLAGS := $(ARCH) -std=gnu11 -O2 -Wall -Wextra -Werror -fvisibility=hidden \
     -ffunction-sections -fno-stack-protector -MMD -MP \
     -D__SWITCH__ -D__SWITCH2__ -I$(LIBOUNCE)/include -I../libkaihen/include

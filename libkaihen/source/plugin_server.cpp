@@ -38,6 +38,11 @@ constexpr s32 WorkerWait_FirstSession = 2;
 // The control thread
 //-----------------------------------------------------------------------------
 
+// The running application, as HEN reported it last. The control thread writes
+// it; pluginRunningApplication reads it.
+Mutex gApplicationLock;
+u64 gApplicationProgramId = 0;
+
 bool isControlCommand(const ounce::CmifRequest& request, u32 command) {
     return request.valid && request.hipc.meta.type == CmifCommandType_Request &&
         request.command_id == command &&
@@ -74,6 +79,15 @@ Result serveControlRequest(PluginService* service) {
     else if (isControlCommand(request, HEN_PLUGIN_CONTROL_REQUEST_EXIT) &&
              __atomic_load_n(&service->handles_exit, __ATOMIC_ACQUIRE))
         rc = svcSignalEvent(service->exit_write);
+    else if (isControlCommand(request, HEN_PLUGIN_CONTROL_APPLICATION) &&
+             request.data_size >= sizeof(u64)) {
+        u64 programId = 0;
+        std::memcpy(&programId, request.data, sizeof(programId));
+        mutexLock(&gApplicationLock);
+        gApplicationProgramId = programId;
+        mutexUnlock(&gApplicationLock);
+        rc = 0;
+    }
     ounce::closeRequestHandles(request);
 
     if (R_SUCCEEDED(rc))
@@ -170,14 +184,14 @@ bool isPluginCommand(const ounce::CmifRequest& request) {
 /// handler may make IPC calls of its own.
 Result callHandler(PluginService* service, const ounce::CmifRequest& request,
                    u8 output[KAIHEN_PLUGIN_MESSAGE_SIZE], size_t* output_size) {
-    if (request.data_size > KAIHEN_PLUGIN_MESSAGE_SIZE)
-        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
-
+    /* The client pads the CMIF request, so data_size can be a few bytes more than
+     * the payload. Hand the handler at most one message; it checks its own sizes. */
     u8 input[KAIHEN_PLUGIN_MESSAGE_SIZE] = {};
-    std::memcpy(input, request.data, request.data_size);
+    const size_t input_size = request.data_size < sizeof(input) ? request.data_size : sizeof(input);
+    std::memcpy(input, request.data, input_size);
     const Result rc = service->handler(request.command_id,
-                                       request.data_size ? input : nullptr,
-                                       request.data_size, output, output_size,
+                                       input_size ? input : nullptr,
+                                       input_size, output, output_size,
                                        service->context);
     if (*output_size > KAIHEN_PLUGIN_MESSAGE_SIZE)
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
@@ -292,6 +306,13 @@ void closeEvents(PluginService* service) {
 }
 
 } // namespace
+
+u64 pluginRunningApplication(void) {
+    mutexLock(&gApplicationLock);
+    const u64 programId = gApplicationProgramId;
+    mutexUnlock(&gApplicationLock);
+    return programId;
+}
 
 Result pluginServiceStart(PluginService* service, Handle control_session,
                           PluginServiceHandler handler, void* context) {

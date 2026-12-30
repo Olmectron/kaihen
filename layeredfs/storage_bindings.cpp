@@ -20,6 +20,20 @@ void* claimedStorage() {
     return reinterpret_cast<void*>(static_cast<std::uintptr_t>(1));
 }
 
+// Whether a view owned by mount_program_id serves a storage opened for
+// program_id, whose base application ID is base_id. bindStorage binds by
+// this rule and hasMountForProgram filters by it, so an open the filter
+// skips could never have bound.
+//
+// A view with no owner serves nothing: baseApplicationId is zero for every
+// program that is not a game, so without that check an unowned view would
+// match each of them.
+bool servesProgram(std::uint64_t mount_program_id, std::uint64_t program_id,
+                   std::uint64_t base_id) {
+    return mount_program_id && program_id &&
+           (mount_program_id == program_id || mount_program_id == base_id);
+}
+
 StorageBinding* claimSlot(StorageBindingTable* table) {
     for (;;) {
         const std::uint32_t count = reservedSlots(table);
@@ -76,12 +90,25 @@ std::uint64_t contentsFolderId(std::uint64_t program_id) {
     return program_id & ~0xfffull;
 }
 
+bool hasMountForProgram(const MountedView* mounts, std::size_t mount_count,
+                        std::uint64_t program_id) {
+    if (!mounts || !program_id)
+        return false;
+    // The same base ID serves every view in the table.
+    const std::uint64_t base_id = baseApplicationId(program_id);
+    for (std::size_t index = 0; index < mount_count; index++) {
+        if (servesProgram(mounts[index].program_id, program_id, base_id))
+            return true;
+    }
+    return false;
+}
+
 bool bindStorage(StorageBindingTable* table, void* storage,
                  std::uint64_t program_id, const MountedView* mount) {
     if (!table || !storage || storage == claimedStorage() ||
         !program_id || !mount ||
-        (mount->program_id != program_id &&
-         mount->program_id != baseApplicationId(program_id)) ||
+        !servesProgram(mount->program_id, program_id,
+                       baseApplicationId(program_id)) ||
         lookupStorage(table, storage))
         return false;
 

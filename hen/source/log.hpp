@@ -6,9 +6,10 @@
 //   [log]
 //   sd = 1
 //
-// The log is a fixed-size in-memory ring buffer. sd appends only the new part
-// of that buffer to hen-log.txt every two seconds, so earlier lines stay on
-// the card. The log is off by default.
+// New lines are queued in a fixed-size buffer, and a thread of the log's own
+// appends them to hen-log.txt every two seconds, so earlier lines stay on the
+// card (a log over 1 MiB is started afresh at HEN's first write). The log is
+// off by default, and nothing is kept then.
 #pragma once
 
 #include <switch.h>

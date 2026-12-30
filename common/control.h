@@ -41,6 +41,7 @@ enum HenControlCommand {
     HenControlCommand_FinishReload = 17,
     HenControlCommand_AdoptReloadClient = 18,
     HenControlCommand_GetApplicationLaunchStatus = 25,
+    HenControlCommand_TakeBootPlugins = 26,
 };
 
 
@@ -111,7 +112,7 @@ NX_INLINE Result henAdoptServiceManager(Service* s, Handle sm) {
 
 /// A plugin that publishes a service.
 typedef struct {
-    HenPluginName name; ///< The plugin's SD filename without .nso.
+    HenPluginName name; ///< The plugin's folder name (its .nso name without the extension).
     u64 process_id;     ///< HEN stops listing the plugin once this process has exited.
 } HenPluginRecord;
 
@@ -120,6 +121,14 @@ NX_INLINE Result henAdoptPlugin(Service* s, const HenPluginRecord* plugin, Handl
     return serviceDispatchIn(s, HenControlCommand_AdoptPlugin, *plugin,
         .in_num_handles = 1,
         .in_handles = {control_session});
+}
+
+/// Leave the plugins that start at boot to HEN, which starts them once startup
+/// is over (game arming running, LayeredFS settled), as it does after a reload.
+/// A HEN that does not know the command answers KAIHEN_RESULT_UNKNOWN_COMMAND:
+/// the bootstrap then starts them itself, as before.
+NX_INLINE Result henTakeBootPlugins(Service* s) {
+    return serviceDispatch(s, HenControlCommand_TakeBootPlugins);
 }
 
 /// Unregister mig:usr and close HEN's port. The sessions already open stay.

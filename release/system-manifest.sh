@@ -23,6 +23,11 @@
 # image.
 set -eu
 
+# GNU sha256sum, or shasum on macOS
+sha256() {
+	if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi
+}
+
 version="${1:?usage: system-manifest.sh VERSION SDCARD COMPONENT=FILES...}"
 sdcard="${2:?usage: system-manifest.sh VERSION SDCARD COMPONENT=FILES...}"
 shift 2
@@ -52,7 +57,7 @@ package_version() {
             [ "$first_file" = 1 ] || printf ',\n'
             first_file=0
             printf '        {"path": "%s", "sha256": "%s", "size": %s}' "$path" \
-                "$(sha256sum "$sdcard/$path" | cut -d' ' -f1)" "$(wc -c < "$sdcard/$path" | tr -d ' ')"
+                "$(sha256 "$sdcard/$path" | cut -d' ' -f1)" "$(wc -c < "$sdcard/$path" | tr -d ' ')"
         done
         printf '\n      ]\n    }'
     done

@@ -23,9 +23,9 @@
 #include "../../common/control.h"
 #include "../../libkaihen/source/plugin_startup.h"
 #include "startup.hpp"
+#include "../../common/plugin_folder.hpp"
 #include "../../common/policy_package.hpp"
 #include "../../common/sd_writer.hpp"
-#include "../../hen/source/plugin_image.hpp"
 
 using BootstrapMemory = ounce::RetainedMemory<ounce::MemoryWriter::RetainedStorage>;
 using BootstrapGate = ounce::LoaderGate<ounce::MemoryWriter::RetainedStorage>;
@@ -40,9 +40,14 @@ enum PluginOutcome : u32 {
     PluginOutcome_Published,       ///< Started and ready, and HEN lists its service.
     PluginOutcome_NotReady,        ///< Started, but not ready in time; its service is not published.
     PluginOutcome_TooManyServices, ///< Started and ready, but HEN already lists HEN_MAX_PLUGINS services.
-    PluginOutcome_NameTooLong,     ///< Not started: the file name is too long.
+    PluginOutcome_NameTooLong,     ///< Not started: the folder name is too long.
     PluginOutcome_PackageFailed,   ///< Not started: its package could not be written.
     PluginOutcome_StartFailed,     ///< Starting it failed, and startup stopped.
+    PluginOutcome_Manual,          ///< Not started: its folder has flags/manual.flag.
+    PluginOutcome_NoExecutable,    ///< Not started: its folder has no <name>.nso.
+    PluginOutcome_MoveFailed,      ///< Not started: <name>.nso could not be moved into its folder.
+    PluginOutcome_BadExecutable,   ///< Not started: <name>.nso is incomplete or not an NSO.
+    PluginOutcome_LaunchRefused,   ///< Not started: PM could not create its process.
 };
 
 struct LaunchState {
@@ -61,6 +66,9 @@ struct LaunchState {
     Result gate_restore_result = 0;
     Result channel_restore_result = 0;
     bool gate_restore_pending = false;
+    /// The last launch failed before any process was created, and the Loader
+    /// gate and memory channel were restored: nothing of it is left running.
+    bool launch_refused = false;
     u64 thread = 0;
     u32 mounts = 0;
     bool exchanged = false;
@@ -445,8 +453,8 @@ static void _launchConnectServices(LaunchState* args, bool plugin) {
     }
 }
 
-/// After the plugins: gives RO HEN's control session and starts game
-/// arming. Then closes the bootstrap's handle of HEN's session.
+/// Gives RO HEN's control session and starts game arming. The caller then
+/// closes the bootstrap's handle of HEN's session (_launchCloseHen).
 static void _launchFinishStartup(LaunchState* args) {
     Service hen = {};
     serviceCreate(&hen, args->hen_session);
@@ -454,7 +462,9 @@ static void _launchFinishStartup(LaunchState* args) {
     if (R_SUCCEEDED(args->result)) {
         args->result = _launchArmGame(args, &hen);
     }
+}
 
+static void _launchCloseHen(LaunchState* args) {
     // RO retains a copy after handoff. Close only our kernel handle;
     // CMIF Close would invalidate the shared session underneath RO.
     svcCloseHandle(args->hen_session);
@@ -473,6 +483,7 @@ static void _launchOne(LaunchState* args, ounce::CompilerTlsScope& tls,
     args->mounts = 0;
     args->exchanged = false;
     args->gate_restore_pending = false;
+    args->launch_refused = false;
     args->gate_restore_result = 0;
     args->channel_restore_result = 0;
     BootstrapMemory memory(args->input.memory, args->reader_session,
@@ -515,6 +526,9 @@ static void _launchOne(LaunchState* args, ounce::CompilerTlsScope& tls,
         package.close();
         args->mark(BootstrapOperation_Launch);
         args->result = args->pm.result;
+        // PM creates no process when the launch fails, for example when
+        // Loader rejects the NSO.
+        args->launch_refused = !args->gate_restore_pending && !args->pm.pid;
         return;
     }
     if (!args->exchanged ||
@@ -540,21 +554,6 @@ static void _launchOne(LaunchState* args, ounce::CompilerTlsScope& tls,
     package.close();
 }
 
-static bool _launchPluginPath(char* out, size_t capacity,
-                              const char* prefix, const char* name,
-                              const char* suffix) {
-    const size_t a = __builtin_strlen(prefix);
-    const size_t b = __builtin_strlen(name);
-    const size_t c = __builtin_strlen(suffix);
-    if (a + b + c + 1 > capacity) {
-        return false;
-    }
-    __builtin_memcpy(out, prefix, a);
-    __builtin_memcpy(out + a, name, b);
-    __builtin_memcpy(out + a + b, suffix, c + 1);
-    return true;
-}
-
 static void _launchRecordPlugin(LaunchState* args, const char* name, PluginOutcome outcome) {
     if (args->plugin_record_count == LaunchState::MaxPluginRecords)
         return;
@@ -567,21 +566,20 @@ static void _launchRecordPlugin(LaunchState* args, const char* name, PluginOutco
     record.result = args->result;
 }
 
-/// Starts the plugin /kaihen/plugins/<name>.nso. A plugin whose name is
-/// too long or whose package cannot be written is skipped: nothing of it has
-/// run. Any later failure sets args->result and stops startup.
+/// Starts /kaihen/plugins/<name>/<name>.nso from <name>.nsp in the same
+/// folder. If the name is too long or the package cannot be written, the
+/// plugin is skipped before anything runs. Any later failure sets
+/// args->result and stops startup.
 static void _launchPlugin(LaunchState* args, ounce::CompilerTlsScope& tls,
                           const SignedPolicy& policy, const char* name) {
+    constexpr char Mount[] = "@Sdcard:";
     char executable[FS_MAX_PATH];
-    char package[FS_MAX_PATH];
-    char package_name[FS_MAX_PATH];
+    char package_name[sizeof(Mount) - 1 + FS_MAX_PATH];
+    // The package's SD path is package_name without the mount prefix.
+    const char* package = package_name + sizeof(Mount) - 1;
     if (__builtin_strlen(name) >= HEN_PLUGIN_NAME_SIZE ||
-        !_launchPluginPath(executable, sizeof(executable),
-                           "/kaihen/plugins/", name, ".nso") ||
-        !_launchPluginPath(package, sizeof(package),
-                           "/kaihen/plugin-packages/", name, ".nsp") ||
-        !_launchPluginPath(package_name, sizeof(package_name),
-                           "@Sdcard:/kaihen/plugin-packages/", name, ".nsp")) {
+        !ounce::pluginFilePath(executable, sizeof(executable), "", name, ".nso") ||
+        !ounce::pluginFilePath(package_name, sizeof(package_name), Mount, name, ".nsp")) {
         _launchRecordPlugin(args, name, PluginOutcome_NameTooLong);
         return;
     }
@@ -600,30 +598,34 @@ static void _launchPlugin(LaunchState* args, ounce::CompilerTlsScope& tls,
 
     args->current_outcome = PluginOutcome_Running;
     _launchOne(args, tls, package_name, true);
+    if (R_FAILED(args->result) && args->launch_refused) {
+        // Nothing of the plugin runs and the gate is back with Loader, so the
+        // next plugin can start.
+        _launchRecordPlugin(args, name, PluginOutcome_LaunchRefused);
+        args->result = 0;
+        return;
+    }
     _launchRecordPlugin(args, name,
         R_FAILED(args->result) ? PluginOutcome_StartFailed : args->current_outcome);
 }
 
-/// Makes sure that /kaihen/plugins exists as a directory, and creates
-/// /kaihen/plugin-packages. `found` is false when there is no plugin
-/// directory, which is not an error.
-static Result _launchPreparePluginDirectories(FsFileSystem* sd, bool* found) {
+/// Checks that /kaihen/plugins is a directory. `found` is false if it does
+/// not exist, which is not an error. Also removes /kaihen/plugin-packages,
+/// left over from earlier versions that stored packages there.
+static Result _launchFindPluginDirectory(FsFileSystem* sd, bool* found) {
     *found = false;
     FsDirEntryType type;
+    if (R_SUCCEEDED(fsFsGetEntryType(sd, "/kaihen/plugin-packages", &type)) &&
+        type == FsDirEntryType_Dir &&
+        R_SUCCEEDED(fsFsDeleteDirectoryRecursively(sd, "/kaihen/plugin-packages")))
+        fsFsCommit(sd);
+
     if (R_FAILED(fsFsGetEntryType(sd, "/kaihen/plugins", &type)))
         return 0;
     if (type != FsDirEntryType_Dir)
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     *found = true;
-
-    Result rc = fsFsGetEntryType(sd, "/kaihen/plugin-packages", &type);
-    if (R_SUCCEEDED(rc))
-        return type == FsDirEntryType_Dir ? 0 : MAKERESULT(Module_Libnx, LibnxError_BadInput);
-
-    rc = fsFsCreateDirectory(sd, "/kaihen/plugin-packages");
-    if (R_SUCCEEDED(rc))
-        rc = fsFsCommit(sd);
-    return rc;
+    return 0;
 }
 
 /// Writes `value` as 8 hexadecimal digits.
@@ -645,9 +647,14 @@ static const char* _launchPluginOutcomeText(PluginOutcome outcome) {
     case PluginOutcome_Published:       return "running; HEN lists its service";
     case PluginOutcome_NotReady:        return "running, but not ready after 5 seconds; its service is not listed";
     case PluginOutcome_TooManyServices: return "running; its service is not listed, because HEN lists 16 already";
-    case PluginOutcome_NameTooLong:     return "not started: the file name is too long";
+    case PluginOutcome_NameTooLong:     return "not started: the folder name is too long";
     case PluginOutcome_PackageFailed:   return "not started: its package could not be written";
     case PluginOutcome_StartFailed:     return "failed to start; the plugins after it were not started";
+    case PluginOutcome_Manual:          return "not started: flags/manual.flag (started by hand only)";
+    case PluginOutcome_NoExecutable:    return "not started: no <name>.nso in its folder";
+    case PluginOutcome_MoveFailed:      return "not started: its .nso could not be moved into its folder";
+    case PluginOutcome_BadExecutable:   return "not started: <name>.nso is incomplete or not an NSO";
+    case PluginOutcome_LaunchRefused:   return "not started: the system could not load it";
     }
     return "unknown";
 }
@@ -681,53 +688,57 @@ static void _launchWritePluginStatus(LaunchState* args) {
         writer.finish();
 }
 
+static void _launchMoveFailed(void* context, const char* name, Result rc) {
+    auto* args = static_cast<LaunchState*>(context);
+    args->result = rc;
+    _launchRecordPlugin(args, name, PluginOutcome_MoveFailed);
+    args->result = 0;
+}
+
+static PluginOutcome _launchSkippedOutcome(ounce::PluginFolderState state) {
+    switch (state) {
+    case ounce::PluginFolderState_Manual:        return PluginOutcome_Manual;
+    case ounce::PluginFolderState_NoExecutable: return PluginOutcome_NoExecutable;
+    case ounce::PluginFolderState_BadExecutable: return PluginOutcome_BadExecutable;
+    default:                                    return PluginOutcome_NameTooLong;
+    }
+}
+
+/// Moves loose .nso files into their folders, then starts the plugins in
+/// load_priority order, with ties broken by name.
 static void _launchPlugins(LaunchState* args, ounce::CompilerTlsScope& tls,
                            const SignedPolicy& policy) {
-    Service root = {};
-    serviceCreate(&root, args->input.fs_root_session);
-    root.own_handle = false;
     FsFileSystem sd = {};
-    FsDir directory = {};
     bool found = false;
+    ounce::PluginFolder plugins[LaunchState::MaxPluginRecords];
+    u32 count = 0;
 
     args->mark(BootstrapOperation_PluginScan);
-    args->result = serviceDispatch(&root, 18,
-        .out_num_objects = 1,
-        .out_objects = &sd.s,
-    );
+    args->result = ounce::openPluginSdCard(args->input.fs_root_session, &sd);
     if (R_FAILED(args->result))
         return;
 
-    args->result = _launchPreparePluginDirectories(&sd, &found);
+    args->result = _launchFindPluginDirectory(&sd, &found);
     if (R_FAILED(args->result) || !found)
         goto close_sd;
 
-    args->result = fsFsOpenDirectory(&sd, "/kaihen/plugins", FsDirOpenMode_ReadFiles, &directory);
-    if (R_FAILED(args->result))
-        goto close_sd;
+    // Start whatever was listed, even if reading the folder failed partway.
+    ounce::movePluginsIntoFolders(&sd, _launchMoveFailed, args);
+    ounce::listPluginFolders(&sd, plugins, LaunchState::MaxPluginRecords, &count);
 
-    for (;;) {
-        FsDirectoryEntry entry = {};
-        s64 count = 0;
-        args->result = fsDirRead(&directory, &count, 1, &entry);
-        if (R_FAILED(args->result) || !count)
+    // Plugins to start are sorted ahead of the skipped ones.
+    for (u32 index = 0; index < count; index++) {
+        if (plugins[index].state != ounce::PluginFolderState_Start)
+            _launchRecordPlugin(args, plugins[index].name,
+                                _launchSkippedOutcome(plugins[index].state));
+    }
+    for (u32 index = 0; index < count; index++) {
+        if (plugins[index].state != ounce::PluginFolderState_Start)
             break;
-
-        const size_t length = __builtin_strlen(entry.name);
-        if (entry.type != FsDirEntryType_File || length < 5 ||
-            __builtin_strcmp(entry.name + length - 4, ".nso"))
-            continue;
-        entry.name[length - 4] = '\0';
-        // LayeredFS belongs to HEN. An older plugin left on SD must not
-        // install a second set of hooks over the built-in resident.
-        if (ounce::samePluginName(entry.name, "layeredfs"))
-            continue;
-
-        _launchPlugin(args, tls, policy, entry.name);
+        _launchPlugin(args, tls, policy, plugins[index].name);
         if (R_FAILED(args->result))
             break;
     }
-    fsDirClose(&directory);
     _launchWritePluginStatus(args);
 
 close_sd:
@@ -757,11 +768,38 @@ static void _launchRun(LaunchState* args, ounce::CompilerTlsScope& tls) {
     if (R_FAILED(args->result)) {
         return;
     }
-    // A plugin that fails to start stops the plugins after it (it may still
-    // hold mig:usr), not the startup: HEN is running already.
-    _launchPlugins(args, tls, policy);
+    // The plugins start as soon as startup is over, started by HEN (as after
+    // a HEN reload) the moment its game arming is idle: a plugin that used FS
+    // during startup could keep startup from finishing (a hang at "Loading
+    // kaiHEN"), and a slow or broken plugin could hold it up. A HEN too old
+    // for that leaves them to the bootstrap, as before: a plugin that fails to
+    // start then stops the plugins after it (it may still hold mig:usr), not
+    // the startup, since HEN is running already.
+    bool hen_starts_plugins = false;
+    {
+        Service hen = {};
+        serviceCreate(&hen, args->hen_session);
+        args->mark(BootstrapOperation_PluginScan);
+        hen_starts_plugins = R_SUCCEEDED(henTakeBootPlugins(&hen));
+        if (!hen_starts_plugins) {
+            _launchPlugins(args, tls, policy);
+        }
+    }
     args->result = 0;
     _launchFinishStartup(args);
+    if (R_FAILED(args->result) && hen_starts_plugins) {
+        // RO or game arming did not start, so HEN, which starts the plugins
+        // from game arming, never will: they start here, as before, so that a
+        // failed step never leaves the console without its plugins. They get
+        // one core then: all cores need LayeredFS.
+        const Result startup_result = args->result;
+        const BootstrapOperation startup_stage = args->stage;
+        args->result = 0;
+        _launchPlugins(args, tls, policy);
+        args->result = startup_result;
+        args->mark(startup_stage);
+    }
+    _launchCloseHen(args);
     if (R_SUCCEEDED(args->result)) {
         args->mark(BootstrapOperation_Complete);
     }

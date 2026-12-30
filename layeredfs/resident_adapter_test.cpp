@@ -143,6 +143,15 @@ std::uint32_t nativeSize(void*, std::uint64_t* out) {
     return 0;
 }
 
+// Stands in for the re-entrant call back into FS that the open hook must not
+// make for a program no published view can serve.
+unsigned counted_size_calls = 0;
+
+std::uint32_t countedNativeSize(void* object, std::uint64_t* out) {
+    counted_size_calls++;
+    return nativeSize(object, out);
+}
+
 std::uint32_t fixedSize(void*, std::uint64_t* out) {
     *out = 8;
     return 0;
@@ -468,6 +477,38 @@ int main() {
     root.active = &unprepared;
     layeredfsBindOpenResult(0, &output_slot);
     assert(!LayeredFs::lookupStorage(&native_bindings, &native));
+
+    // Every RomFS open in the system reaches the open hook. An open for a
+    // program no published view can serve must not call back into FS from
+    // inside FS's open continuation: doing that for the library applets and
+    // the HOME menu froze them as soon as one view was published (issue #41).
+    LayeredFs::StorageBindingTable other_bindings = {};
+    LayeredFs::ResidentContext counted_context = native_context;
+    counted_context.original_size = countedNativeSize;
+    counted_context.bindings = &other_bindings;
+    root.active = &counted_context;
+    root.fallback = &counted_context;
+    constexpr std::uint64_t Unserved[] = {
+        0x0100000000001005ull,  // the error applet
+        0x0100000000001000ull,  // the HOME menu
+        0x0100000000001008ull,  // the software keyboard
+        0x0100f2c0115b7000ull,  // another game, no view of its own
+    };
+    for (const std::uint64_t unserved : Unserved) {
+        backing[5] = unserved;
+        layeredfsBindOpenResult(0, &output_slot);
+        assert(!LayeredFs::lookupStorage(&other_bindings, &native));
+        assert(counted_size_calls == 0);
+        assert(root.binding_state == 0);
+    }
+    // The view's own program still pays for the size query and still binds.
+    backing[5] = NativeZeldaId;
+    layeredfsBindOpenResult(0, &output_slot);
+    assert(counted_size_calls == 1);
+    assert(LayeredFs::lookupStorage(&other_bindings, &native) == &prepared);
+    layeredfsRetireStorage(&native);
+    assert(!LayeredFs::lookupStorage(&other_bindings, &native));
+    assert(root.binding_state == 0);
 #endif
     layeredfsContext = nullptr;
 }

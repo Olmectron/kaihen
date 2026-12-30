@@ -6,7 +6,7 @@ LIBOUNCE_NX ?= ../../../../api_reimplement/libounce-nx/nx
 include $(LIBOUNCE_NX)/switch2_cpu.mk
 # The built-in resident's code pages. HEN's heap layout (BuiltinCodeSize in
 # ../hen/source/layeredfs_heap_layout.hpp) must reserve the same size.
-BUILTIN_CODE_SIZE := 0x8000
+BUILTIN_CODE_SIZE := 0x9000
 A64_RESIDENT_FLAGS := $(SWITCH2_CPU) -mtp=soft -std=gnu++20 -O2 \
     -Wall -Wextra -Werror -MMD -MP -ffreestanding -fno-builtin \
     -fno-exceptions -fno-rtti -fPIE -mbranch-protection=bti \
@@ -40,7 +40,8 @@ all: build/codefs-view-test build/codefs-scan-test \
      build/resident-adapter-test build/resident-adapter-versioned-test \
      build/resident-package-test build/tail-image-test \
      build/storage-identity-test \
-     build/storage-bindings-test
+     build/storage-bindings-test \
+     build/handoff-broker-test
 
 build:
 	mkdir -p $@
@@ -221,9 +222,7 @@ build/signed-policy.a64.o: signed_policy.cpp signed_policy.hpp \
 build/codefs-mount.a64.o: codefs_mount.cpp codefs_mount.hpp \
                           codefs_identity.hpp codefs_scan.hpp \
                           signed_policy.hpp | build
-	$(A64_PREFIX)g++ $(SWITCH2_CPU) -mtp=soft -std=gnu++20 -Os \
-	    -Wall -Wextra -Werror -MMD -MP -ffreestanding -fno-builtin \
-	    -fno-exceptions -fno-rtti -fPIE -c $< -o $@
+	$(A64_PREFIX)g++ $(A64_RESIDENT_SMALL_FLAGS) -c $< -o $@
 
 build/codefs-bindings.a64.o: codefs_bindings.cpp codefs_bindings.hpp \
                              codefs_mount.hpp | build
@@ -318,6 +317,10 @@ build/storage-bindings-test: storage_bindings.cpp storage_bindings_test.cpp \
                              storage_bindings.hpp resident_adapter.hpp | build
 	$(CXX) $(CXXFLAGS) storage_bindings.cpp storage_bindings_test.cpp -o $@
 
+build/handoff-broker-test: handoff_broker.cpp handoff_broker_test.cpp \
+                           handoff_broker.hpp resident_adapter.hpp | build
+	$(CXX) $(CXXFLAGS) handoff_broker.cpp handoff_broker_test.cpp -o $@
+
 test: all
 	./build/romfs-compose-test
 	./build/romfs-image-test
@@ -346,6 +349,7 @@ test: all
 	./build/tail-image-test
 	./build/storage-identity-test
 	./build/storage-bindings-test
+	./build/handoff-broker-test
 
 # The built-in resident has BUILTIN_CODE_SIZE code pages and is installed by
 # HEN.
@@ -361,6 +365,11 @@ build/builtin-resident-adapter.o: resident_adapter.cpp \
                                   resident_adapter.hpp \
                                   resident_memory_layout.h | build
 	$(A64_PREFIX)g++ $(A64_RESIDENT_FLAGS) -DLAYEREDFS_VERSIONED \
+	    -DLAYEREDFS_BUILTIN -c $< -o $@
+
+build/builtin-handoff-broker.o: handoff_broker.cpp handoff_broker.hpp \
+                                resident_adapter.hpp | build
+	$(A64_PREFIX)g++ $(A64_RESIDENT_SMALL_FLAGS) -DLAYEREDFS_VERSIONED \
 	    -DLAYEREDFS_BUILTIN -c $< -o $@
 
 # (nx2 fork) small: the resident's code pages are nearly full
@@ -392,6 +401,7 @@ build/builtin-resident.elf: build/builtin-resident-header.o \
                             build/builtin-resident-entry.o \
                             build/codefs-entry.o \
                             build/builtin-resident-adapter.o \
+                            build/builtin-handoff-broker.o \
                             build/builtin-overlay_map.o \
                             build/builtin-storage_identity.o \
                             build/builtin-storage_bindings.o \
@@ -458,5 +468,8 @@ build/fs-plan.a64.o: fs_plan.cpp fs_plan.hpp tail_image.hpp \
 
 builtin-installer: build/codefs-hooks.a64.o build/fs-plan.a64.o
 
+clean:
+	rm -rf build
+
 -include $(wildcard build/*.d)
-.PHONY: all test builtin-image builtin-installer
+.PHONY: all test builtin-image builtin-installer clean

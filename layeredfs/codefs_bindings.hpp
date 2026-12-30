@@ -33,10 +33,13 @@ struct CodeFsModuleOverride {
     uint32_t reserved;
 };
 
-/// [modules] attach of kaiHEN's configuration: whether a Switch 2 game's
-/// view gets kaiHEN's attach module, and the games that override it.
+/// [modules] of kaiHEN's configuration.
 struct CodeFsModuleSettings {
+    /// Whether a Switch 2 game's view gets kaiHEN's attach module, unless the
+    /// game overrides it.
     uint32_t attach;
+    /// Whether creport's view gets kaiHEN's creport.
+    uint32_t creport;
     uint32_t override_count;
     CodeFsModuleOverride overrides[CodeFsModuleOverrideCapacity];
 };
@@ -121,6 +124,9 @@ struct CodeFsBindingTable {
     // HEN writes these before it turns forwarding on, and does not change
     // them while the table is in use.
     CodeFsModuleSettings modules;
+    // HEN writes these while the table is in use, as plugins ask for it and
+    // end: readCodeFsModuleFolders reads them.
+    CodeFsModuleFolders module_folders;
     CodeFsBinding slots[CodeFsBindingCapacity];
     CodeFsDirectoryBinding directories[CodeFsDirectoryCapacity];
     CodeFsFileBinding files[CodeFsFileCapacity];
@@ -164,10 +170,19 @@ bool retireCodeFsBinding(CodeFsBindingTable* table, void* filesystem);
 /// or else the default.
 bool codeFsAttachesModule(const CodeFsBindingTable* table, uint64_t program_id);
 
+/// Copies the table's module folders, or none (count zero, and false) when HEN
+/// is writing them.
+bool readCodeFsModuleFolders(const CodeFsBindingTable* table, CodeFsModuleFolders* out);
+
 /// Reject HEN's package donor even though its signed main.npdm carries a
 /// normal game ID. This is an additional guard, not proof of native origin.
 bool isCodeFsPackageDonor(const CodeFsBindingTable* table,
                           const void* filesystem_interface);
+
+/// Forgets the package donor when FS releases it. FS may give its address to
+/// the next program's code mount.
+void releaseCodeFsPackageDonor(CodeFsBindingTable* table,
+                               const void* filesystem_interface);
 
 struct CodeFsDirectoryLease {
     CodeFsDirectoryBinding* slot;

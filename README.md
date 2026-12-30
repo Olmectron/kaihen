@@ -4,19 +4,19 @@ kaiHEN (改変) is a homebrew environment and minimal "custom firmware" for Swit
 
 ## About this fork (nx2)
 
-This branch, `nx2-usb-romfs-autoloader-20261208.1`, is
-[SeanHeuc/kaihen](https://github.com/SeanHeuc/kaihen) `20261208.1` (the
-kaiHEN that Civ-Autoloader advises: HEN and plugin reload, R at a game's
-launch) with a few additions for tools that run a game from SD card files
-(nx2-layered, nx2-flow). A title folder that doesn't use them behaves exactly
-as with stock kaiHEN. All of them are marked "(nx2 fork)" in the code.
+This branch, `nx2-1.0.0`, is
+[ouncebrew/kaihen](https://github.com/ouncebrew/kaihen) `1.0.0` (crash
+reports, plugins on all cores, code views for system programs) with a few
+additions for tools that run a game from SD card files (nx2-layered,
+nx2-flow). A title folder that doesn't use them behaves exactly as with stock
+kaiHEN. All of them are marked "(nx2 fork)" in the code.
 
 It changes two of kaiHEN's files, `kaihen/bin/hen/main` and
-`kaihen/bin/ro/main`; the rest of the card is `20261208.1`'s own, and must be
-that version. nx2-flow's releases attach them as one zip,
-`kaihen-nx2-fork-20261208.1.zip`.
+`kaihen/bin/ro/main`; the rest of the card is `1.0.0`'s own, and must be
+that version. The earlier line of the same work, on SeanHeuc/kaihen
+`20261208.1`, is the branch `nx2-usb-romfs-autoloader-20261208.1`.
 
-### What this branch changes over SeanHeuc/kaihen 20261208.1
+### What this branch changes over kaiHEN 1.0.0
 
 | Change | Where | What it is for |
 | --- | --- | --- |
@@ -24,9 +24,9 @@ that version. nx2-flow's releases attach them as one zip,
 | The kept file is given back | same file, `layeredfsCloseImageFiles()` | It is closed when the game's storage is retired, so the image can be renamed or deleted once the game is closed. A kept file whose read fails is closed and opened again once before the read is given up. Tried on a console: closing a game, and sleeping for 4, 6 and 30 minutes in the middle of a video. |
 | `romfs.whole`, `romfs.layer.bin`, `nx2.ini` | `layeredfs/`, `hen/source/` | As below: a whole RomFS image, a second image over it, and files named where they are. |
 | An image on a USB drive or a PC (`usb:/`, `net:/`) | `usbms/`, `hen/source/net_client.cpp`, `ro/source/fs_memory.cpp` | As below. This is the part that changes RO. Loose mod files and these two sources are read as before: only an image on the SD card is kept open. |
-| `[diag]` in `sd:/kaihen/kaihen.ini` | `hen/source/diag.cpp`, `layeredfs/read_diag.cpp` | Off unless asked for. `heartbeat = 5` writes a line to `sd:/kaihen/heartbeat.txt` every 5 seconds while a game runs; `reads = 1` adds the game's reads to it: how many, the longest one, how many failed (with the last one's result, offset and size) and how many times the kept file was opened again. For reports of freezes and stutter. |
+| `[diag]` in `sdmc:/kaihen/config/kaihen.ini` | `hen/source/diag.cpp`, `layeredfs/read_diag.cpp` | Off unless asked for. `heartbeat = 5` writes a line to `sd:/kaihen/heartbeat.txt` every 5 seconds while a game runs; `reads = 1` adds the game's reads to it: how many, the longest one, how many failed (with the last one's result, offset and size) and how many times the kept file was opened again. For reports of freezes and stutter. |
 | `sd:/kaihen/layeredfs/status.txt` | `hen/source/` | After each start: which files served the game and whether the view was made, or why not. |
-| `tools/hen-reload` | a program for hbmenu | Asks HEN for the reload that `20261208.1` added, and shows each step. |
+| `tools/hen-reload` | a program for hbmenu | Asks HEN for its reload, and shows each step. |
 
 Known limits of this build:
 
@@ -37,9 +37,10 @@ Known limits of this build:
   console it was tried on. Restart the console after replacing these files.
 - A sleep of days was not tried, nor a USB drive or a PC with this build
   (that code is the same as on the `20261202.1` branch).
-- `layeredfs`'s resident runs inside FS from read-only pages and is at most
-  0x8000 bytes: the state it changes lives in `ResidentRoot`, which is now
-  exactly full (0x80 bytes).
+- `layeredfs`'s resident runs inside FS from read-only pages of a fixed size
+  (`BUILTIN_CODE_SIZE`): the state it changes lives in `ResidentRoot`, which
+  holds kaiHEN's words and the fork's (0x98 of 0xa0 bytes), so HEN places it
+  0x20 lower in its page than stock kaiHEN does (`VersionRootOffset`).
 
 Tests: `make -C layeredfs test` on a PC includes
 `build/romfs-path-source-test`, which reads two images from several threads
@@ -143,15 +144,18 @@ There are also various fake kaiHEN downloads going around, so please be careful!
 - `ro/`: an `ldr:ro` service. It maps NROs into its clients' processes,
   publishes JIT code for them, and gives initialized clients a session with
   HEN.
-- `bootstrap/`: the startup program. It starts HEN and the plugins, hands
-  them the sessions they keep, and connects RO to HEN.
+- `bootstrap/`: the startup program. It starts HEN, hands it the sessions it
+  keeps, and connects RO to HEN. HEN starts the plugins once startup is over.
 - `hen/`: HEN service. It starts the homebrew loader when a
   native game is opened with R held, gives each program its own session on
   an SM proxy, and serves the homebrew interface. See `hen/README.md`.
-- `layeredfs/`: game mods from the SD card. HEN installs it into the FS
-  process when it starts. See `layeredfs/README.md`.
+- `layeredfs/`: game and system program mods from the SD card. HEN installs it
+  into the FS process when it starts. See `layeredfs/README.md`.
 - `attach/`: a small module that LayeredFS adds to Switch 2 games, so that
   plugins can reach the running game. See `attach/README.md`.
+- `creport/`: a creport replacement that LayeredFS adds to the system's
+  `creport`, so that a crashing program leaves a full report in the error log.
+  See `creport/README.md`.
 - `libkaihen/`: kaiHEN's homebrew API, with added JIT support.
 - `common/`: code and protocol definitions.
 
@@ -191,6 +195,16 @@ This builds RO (`ro/build/main`), HEN (`hen/build/main`), the bootstrap
 (`bootstrap/build/bootstrap.bin`) and libkaihen (`libkaihen/build/`).
 `make LIBOUNCE=DIR` can build against another libounce.
 
+```sh
+make sdout [BASE_ZIP=path/to/kaiHEN.zip]
+```
+
+writes `sdout/`, everything a console needs laid out as the SD card's root:
+kaiHEN's own binaries and nx-hbloader built here, and nx-hbmenu, OunceShell, the
+shared libraries (`kaihen/lib/`), `kaihen/system.json` and the licenses
+(`kaihen/licenses/`) from a kaiHEN release zip, downloaded once from `BASE_URL`
+(release `BASE_VERSION`) unless `BASE_ZIP` names a local one.
+
 With Docker (or Podman), in the devkit's image.
 
 ```sh
@@ -198,7 +212,7 @@ docker build --output out .
 ```
 
 writes `out/ro/main`, `out/hen/main`, `out/attach/subsdk`,
-`out/bootstrap.bin` and `out/libkaihen/`.
+`out/creport/rtld`, `out/bootstrap.bin` and `out/libkaihen/`.
 
 ```sh
 docker build --build-arg RELEASE=1 --output out .
@@ -208,14 +222,15 @@ writes the release, `out/kaiHEN.zip`. Its `sdcard/` folder is the SD card:
 nx-hbmenu (`sdcard/hbmenu.nro`), RO, kaiHEN and nx-hbloader
 (`sdcard/kaihen/bin/ro/main`, `sdcard/kaihen/bin/hen/main`,
 `sdcard/kaihen/bin/game/main`), the attach module
-(`sdcard/kaihen/bin/attach/subsdk`), OunceShell
+(`sdcard/kaihen/bin/attach/subsdk`), the creport replacement
+(`sdcard/kaihen/bin/creport/rtld`), OunceShell
 (`sdcard/switch/ounceshell/ounceshell.nro`, a file manager with an FTP server), and the
 shared libraries of dynamically linked programs from the devkit's packages
 (`sdcard/kaihen/lib/`), all built at the commits that the Dockerfile names.
-The acquisition tool also reads RO from there during startup, and
-`sdcard/kaihen/bootstrap.bin` is the native bootstrap: Civ-Autoloader reads
-it from the card, and the acquisition tool reads it from this folder.
-`licenses/` has the licenses of everything in the zip.
+The acquisition tool also reads RO from there during startup. It reads
+`bootstrap.bin` itself; `sdcard/kaihen/bootstrap.bin` is the same file, for
+loaders that start kaiHEN from the card (Civ-Autoloader). `licenses/` has the
+licenses of everything in the zip.
 
 The host tests, `sh hen/test.sh` and `sh ro/test.sh`,
 build with the host compiler and read libounce's headers from

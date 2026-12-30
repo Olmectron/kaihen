@@ -24,7 +24,7 @@
 
 namespace {
 
-constexpr u32 MaxSessions = 16;
+constexpr u32 MaxSessions = 24;
 constexpr u32 PortCount = 3;
 constexpr u64 RegistrationRetryNs = 50000000;
 
@@ -34,11 +34,12 @@ struct RoPort {
     const char* name;
     u32 space;
     bool fs_memory; ///< ro:dmnt: FS and application memory access, and diagnostics.
+    u32 max_sessions;
 };
 constexpr RoPort ServicePorts[PortCount] = {
-    {"ldr:ro", 1, false},
-    {"ldr:ro", 2, false},
-    {"ro:dmnt", 1, true},
+    {"ldr:ro", 1, false, 8},
+    {"ldr:ro", 2, false, 8},
+    {"ro:dmnt", 1, true, 4},
 };
 
 class RoServer {
@@ -60,7 +61,8 @@ class RoServer {
             Handle port = INVALID_HANDLE;
             Result rc =
                 smRegisterServiceInSpace(&port, ServicePorts[i].space,
-                                         smEncodeName(ServicePorts[i].name), false, 4);
+                                         smEncodeName(ServicePorts[i].name), false,
+                                         ServicePorts[i].max_sessions);
             if (R_SUCCEEDED(rc)) {
                 ports_[i].reset(port);
             }

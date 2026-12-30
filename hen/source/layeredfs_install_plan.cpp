@@ -25,9 +25,15 @@
 #include "layeredfs_heap_channel.hpp"
 #include "layeredfs_heap_layout.hpp"
 #include "layeredfs_snapshot.hpp"
+#include "../../layeredfs/handoff_broker.hpp"
 #include "usb_image.hpp"
 #include "../../layeredfs/resident_memory_layout.h"
 #include "../../layeredfs/resident_package.hpp"
+#include "../../libkaihen/source/plugin_startup.h"
+
+static_assert(LayeredFs::HandoffCommandPut == PluginHandoffCommand_Put);
+static_assert(LayeredFs::HandoffCommandTake == PluginHandoffCommand_Take);
+static_assert(LayeredFs::HandoffCommandCancel == PluginHandoffCommand_Cancel);
 
 extern "C" {
 extern const u8 layeredfs_tail_image_start[];
@@ -150,6 +156,7 @@ Result LayeredFsInstallation::prepare(Service* ro, Handle fs_process,
         return InvalidState;
     plan_ = {};
     carry_ = carry;
+    R_TRY(svcGetProcessId(&hen_process_id_, CUR_PROCESS_HANDLE));
     const bool reuse = carry.state == HenLayeredFsCarryState_Reusable &&
         carry.region_size >= HeapExpansion;
     reuses_region_ = reuse;
@@ -260,6 +267,7 @@ Result LayeredFsInstallation::prepare(Service* ro, Handle fs_process,
     prepared_ = true;
     ro_ = ro;
     fs_process_ = fs_process;
+    fs_root_ = fs_root;
     domain_table_ = domain_table;
     adoptPinnedSdFilesystem();
     return 0;
@@ -401,6 +409,11 @@ bool LayeredFsInstallation::fillResidentSlots(u8* image,
                 text_base + plan.codefs_hooks[index].continuation))
             return false;
     }
+    if (plan.handoff_hook.hook.target &&
+        !builtin_image_.setSlot(
+            image, ResidentSlot::HandoffOriginal,
+            text_base + plan.handoff_hook.hook.continuation))
+        return false;
     return true;
 }
 
@@ -464,7 +477,10 @@ Result LayeredFsInstallation::stageMapped(Handle storage,
                                       romfs_mounts),
                      &romfs_bindings, sizeof(romfs_bindings));
     LayeredFs::ResidentRoot root = {};
-    static_assert(sizeof(root) <= 0xfe0 - VersionRootOffset);
+    static_assert(sizeof(root) <= VersionRootEnd - VersionRootOffset);
+    // (nx2 fork) and the context built above ends before the root
+    static_assert(sizeof(LayeredFs::SingleOverlayHeader) + 1 <=
+                  VersionRootOffset);
     root.active = reinterpret_cast<const LayeredFs::ResidentContext*>(
         static_cast<uintptr_t>(data_address));
     root.fallback = root.active;
@@ -474,6 +490,7 @@ Result LayeredFsInstallation::stageMapped(Handle storage,
     root.wrapper_vtable = text_base + fs.profile.storage_wrapper_vtable;
     root.program_backing_vtable =
         text_base + fs.profile.program_backing_vtable;
+    root.handoff.hen_pid = hen_process_id_;
     __builtin_memcpy(data + VersionRootOffset, &root, sizeof(root));
 
     LayeredFsHeapChannel writer(storage, pointer_offset, data_offset);
@@ -658,6 +675,25 @@ Result LayeredFsInstallation::activateForwarding() {
             ro_, &mapped_hooks_);
         return R_FAILED(mapped_restore) ? mapped_restore : result;
     }
+    if (fs.handoff_hook.hook.target) {
+        const Result handoff_rc = LayeredFs::installHandoffHook(
+            ro_, fs_process_, fs, text_base,
+            residentEntry(ResidentEntry::HandoffProcessMessage),
+            &handoff_hook_);
+        if (R_SUCCEEDED(handoff_rc)) {
+            handoff_active_ = true;
+        } else if (handoff_hook_.entry_may_be_visible) {
+            const Result code_restore = LayeredFs::removeCodeFsEntryHooks(
+                ro_, &codefs_hooks_);
+            if (R_FAILED(code_restore)) return code_restore;
+            const Result open_restore = LayeredFs::removeOpenEntryHooks(
+                ro_, &open_hooks_);
+            if (R_FAILED(open_restore)) return open_restore;
+            const Result mapped_restore = LayeredFs::removeMappedEntryHooks(
+                ro_, &mapped_hooks_);
+            return R_FAILED(mapped_restore) ? mapped_restore : handoff_rc;
+        }
+    }
     forwarding_active_ = true;
     current_context_address_ = plan_.heap_source + DataOffset;
     return 0;
@@ -666,6 +702,8 @@ Result LayeredFsInstallation::activateForwarding() {
 Result LayeredFsInstallation::restoreNativeEntries() {
     if (!tail_attempted_) return 0;
     if (!ro_) return InvalidState;
+    if (handoff_hook_.count >= 3)
+        R_TRY(LayeredFs::removeHandoffEntryHook(ro_, &handoff_hook_));
     if (codefs_hooks_.count >= LayeredFs::CodeFsStagingPatchCount)
         R_TRY(LayeredFs::removeCodeFsEntryHooks(ro_, &codefs_hooks_));
     if (open_hooks_.count >= 12)
@@ -674,6 +712,7 @@ Result LayeredFsInstallation::restoreNativeEntries() {
         R_TRY(LayeredFs::removeMappedEntryHooks(ro_, &mapped_hooks_));
     if (tail_hooks_.count >= 8)
         R_TRY(LayeredFs::removeEntryHooks(ro_, &tail_hooks_));
+    handoff_active_ = false;
     forwarding_active_ = false;
     tail_installed_ = false;
     return 0;
@@ -800,6 +839,7 @@ Result LayeredFsInstallation::removeStagedCode() {
         }
         return 0;
     };
+    R_TRY(remove(handoff_hook_.patches, &handoff_hook_.count));
     R_TRY(remove(codefs_hooks_.patches, &codefs_hooks_.count));
     R_TRY(remove(open_hooks_.patches, &open_hooks_.count));
     R_TRY(remove(mapped_hooks_.patches, &mapped_hooks_.count));
@@ -830,6 +870,8 @@ Result LayeredFsInstallation::uninstall(Handle storage, s64 pointer_offset,
     if (!idle) return KAIHEN_RESULT_PLUGIN_BUSY;
 
     *changed = true;
+    if (handoff_active_ && fs_root_ != INVALID_HANDLE)
+        pluginCancelHandoff(fs_root_);
     R_TRY(restoreNativeEntries());
     R_TRY(waitForWorkers(storage, pointer_offset, data_offset));
     R_TRY(removeStagedCode());
@@ -884,6 +926,10 @@ bool LayeredFsInstallation::mappedVerified() const {
 
 bool LayeredFsInstallation::forwardingActive() const {
     return forwarding_active_;
+}
+
+bool LayeredFsInstallation::handoffReady() const {
+    return forwarding_active_ && handoff_active_;
 }
 
 bool LayeredFsInstallation::memoryChannelSafe() const {

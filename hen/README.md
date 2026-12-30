@@ -2,8 +2,10 @@
 
 HEN is the resident homebrew environment. The native bootstrap starts it
 and hands it the sessions it keeps for the whole boot: the FS proxy root,
-FS's SM session, the process handles for game launches, and the control
-sessions of the plugins. Build it with `make` in kaiHEN (or `make -C hen`);
+FS's SM session and the process handles for game launches. Once startup is
+over, HEN starts the plugins in `/kaihen/plugins` itself, as it does after a
+reload, and writes `/kaihen/plugin-status.txt` (`../libkaihen/PLUGINS.md`).
+Build it with `make` in kaiHEN (or `make -C hen`);
 `sh hen/test.sh` runs its host tests.
 
 One thread serves HEN's IPC and runs game arming as resumable steps. A
@@ -23,7 +25,8 @@ missing key or a value that does not parse, HEN uses the default
 | Section | Key | Default | Values |
 | --- | --- | --- | --- |
 | `layeredfs` | `enabled` | `1` | `1`/`true`: HEN installs LayeredFS and games get their mods. `0`/`false`: no mods. |
-| `modules` | `attach` | `0` | `1`: LayeredFS adds kaiHEN's attach module to every Switch 2 game, so that RO holds the game's process handle while it runs and plugins can reach the game (`../attach/README.md`). Turn it on for a plugin that needs it, such as a cheat engine. `0`: games run unchanged. Needs LayeredFS. |
+| `modules` | `attach` | `1` | `1`: LayeredFS adds kaiHEN's attach module to every 64-bit game, so that RO holds the game's process handle while it runs and plugins can reach the game, and the modules that running plugins add to games (`../attach/README.md`). `0`: games run unchanged. Needs LayeredFS. |
+| `modules` | `creport` | `1` | `1`: LayeredFS adds kaiHEN's creport replacement to the system's `creport` as its `rtld`, so that a crashing program leaves a full report in the error log (`../creport/README.md`). `0`: `creport` runs unchanged unless a mod gives it an `rtld` of its own. Needs LayeredFS. |
 | `hbloader` | `override_key` | `R` | The button that, held when a game starts, opens hbmenu: `A`, `B`, `X`, `Y`, `LS`, `RS`, `L`, `R`, `ZL`, `ZR`, `PLUS`, `MINUS`, `DLEFT`, `DUP`, `DRIGHT` or `DDOWN`, as in Atmosphère's `override_config.ini`. Atmosphère's `!` (hbmenu unless the button is held) is not supported. |
 | `log` | `sd` | `0` | `1`/`true`: HEN appends its diagnostics to `sdmc:/kaihen/hen-log.txt` every two seconds. `0`/`false`: no log. |
 | `diag` | `heartbeat` | `0` | (nx2 fork) The seconds, 1 to 3600, between two lines that HEN appends to `sdmc:/kaihen/heartbeat.txt`; `0`: none. See below. |
@@ -42,13 +45,14 @@ enabled = 1
 [hbloader]
 override_key = ZR
 
-; Only Ocarina of Time gets the attach module.
+; Every game but Ocarina of Time gets the attach module.
 [game.0400486024dec000]
-attach = 1
+attach = 0
 ```
 
-`[log] sd` keeps a fixed-size log in memory and appends only the new lines
-to `sdmc:/kaihen/hen-log.txt` every two seconds. It is off by default.
+`[log] sd` queues new lines in a fixed-size buffer and appends them to
+`sdmc:/kaihen/hen-log.txt` every two seconds; a log over 1 MiB is started
+afresh at HEN's first write. It is off by default, and nothing is kept then.
 
 `[diag]` (nx2 fork) is for a game that stops answering where no PC watches
 the console. With `heartbeat = 5`, a thread of HEN's appends a line to
@@ -75,7 +79,7 @@ plugin, creates an SM proxy session and a clone of the FS root.
 Homebrew programs get a HEN session through RO
 (`kaihenOpenHomebrewSession` in `libkaihen/include/kaihen.h`). Its
 commands are declared in `libkaihen/include/kaihen/protocol.h`, protocol
-version 14:
+version 15:
 
 | Command | Returns |
 |---|---|
@@ -91,6 +95,7 @@ version 14:
 | 25 `GetApplicationLaunchStatus` | the application creation hook and the last resume |
 | 26 `GetCurrentGameProcessHandle` | a copy of the current application's retained process handle, when RO has supplied one |
 | 27 `GetFilesystemProcess` | a copy of FS's process handle, for `kaihen/patch.h` |
+| 28 `AddGameModules` | nothing; games that start get the modules of a folder on the SD card while the session is open (`../attach/README.md`) |
 | 100 `RunPluginAction` | nothing; HEN starts, stops or restarts a plugin |
 | 101 `GetPluginActionStatus` | the progress and result of the last plugin action |
 | 102 `GetRunningPluginName` | the running plugins, with or without IPC |
@@ -99,7 +104,7 @@ version 14:
 | 106 `CancelReload` | nothing; withdraws a reload that has changed nothing yet |
 | 107 `ReloadHenFromApplication` | a session with the new HEN, which replaces this one while the calling application stays open |
 
-A HEN without commands 100 to 103 or 105 to 107 answers `KAIHEN_RESULT_UNKNOWN_COMMAND`.
+A HEN without commands 28, 100 to 103 or 105 to 107 answers `KAIHEN_RESULT_UNKNOWN_COMMAND`.
 
 The FS root is already initialized. libounce installs it as the `fsp-srv`
 override and clones it without sending `SetCurrentProcess`, which would
@@ -133,18 +138,21 @@ the HOME Menu: hbmenu's sessions with the old HEN are gone.
 1. HEN starts the new HEN beside itself, as it starts a plugin, and copies it
    every handle that the bootstrap gave. Up to here a failure ends the new
    process and the old HEN goes on. So does closing the app that asked, or
-   `CancelReload`. From the next step on the reload finishes without the app.
-2. With Loader's FS requests held, it removes LayeredFS's entry branches from
+   `CancelReload`. From step 3 on the reload finishes without the app.
+2. It stops the plugins. If the reload fails before LayeredFS changes, the old
+   HEN starts them again.
+3. With Loader's FS requests held, it removes LayeredFS's entry branches from
    FS, waits until no FS worker is in the resident, and removes the rest. The
    6 MiB that LayeredFS added to FS's heap stay, and the new HEN uses them
    again, so FS does not grow with each reload. Only a HEN that needs a larger
    region adds its own.
-3. It stops the plugins, points RO at the new HEN and exits.
-4. The new HEN replaces RO (`source/ro_reloader.cpp`): it starts
+4. It points RO at the new HEN and exits.
+5. The new HEN replaces RO (`source/ro_reloader.cpp`): it starts
    `/kaihen/bin/ro/main` beside the running RO, ends that one, and connects to
    the new one. Up to the old RO's end a failure leaves it running.
-5. It reads `kaihen.ini`, installs its own LayeredFS and starts
-   `/kaihen/plugins`.
+6. It reads `kaihen.ini`, installs its own LayeredFS and starts the plugins
+   in `/kaihen/plugins` as at boot, without those whose folder has
+   `flags/manual.flag`.
 
 When LayeredFS cannot be removed completely, the new HEN runs without mods
 until the console restarts. `/kaihen/hen-reload.txt` has the last reload's

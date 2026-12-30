@@ -1,0 +1,131 @@
+diff --git a/switch2/clean_main.cpp b/switch2/clean_main.cpp
+index 5977a16..d78adfc 100644
+--- a/switch2/clean_main.cpp
++++ b/switch2/clean_main.cpp
+@@ -51,6 +51,51 @@ size_t g_heap_size = 0;
+ Result g_sm_result = 0;
+ bool g_sm_open = false;
+ 
++//-----------------------------------------------------------------------------
++// Frame rate (kaiHEN: for homebrew)
++//-----------------------------------------------------------------------------
++
++// The frame rate of the program that runs in this process, kept as a plugin in
++// a game (Lite Salt) keeps the game's. The loader only holds it: it gives its
++// address to each program as the homebrew ABI entry 'OFPS' (config.h), and a
++// library that counts its pictures (kaiHEN's libounce counter; a game loader
++// such as N Launcher's, through it) writes there. Status Monitor reads it
++// through ro:dmnt. The layout is KaihenFps, version 2, the same as for games.
++// Reset for each program.
++constexpr u64 FpsMagic = UINT64_C(0x3130305350464B48); // "HKFPS001"
++constexpr u32 FpsVersion = 2;
++
++struct FrameCounter {
++    u64 magic;
++    u32 version, status, seq, modules, links, fps;
++    u64 frames, last_tick;
++    u32 ticks[10];
++    u32 ticks_pos;
++    u32 windows, window_fps[4];
++    u32 reserved;
++};
++static_assert(__builtin_offsetof(FrameCounter, reserved) == 0x70, "KaihenFps version 2");
++
++// In .data (the magic makes it non-zero), near the start of the loader's
++// read-write region, where Status Monitor looks for it.
++alignas(64) volatile FrameCounter g_frame_counter = {
++    FpsMagic, FpsVersion, 0, 0, 0, 0, 0, 0, 0, {}, 0, 0, {}, 0};
++
++// A new program's frame rate starts from nothing (the one before has returned).
++void resetFrameCounter() {
++    volatile FrameCounter& f = g_frame_counter;
++    __atomic_add_fetch(&f.seq, 1, __ATOMIC_RELEASE); // odd: writing
++    f.status = 0;
++    f.fps = 0;
++    f.frames = 0;
++    f.last_tick = 0;
++    for (u32 i = 0; i < 10; i++) f.ticks[i] = 0;
++    f.ticks_pos = 0;
++    f.windows = 0;
++    for (u32 i = 0; i < 4; i++) f.window_fps[i] = 0;
++    __atomic_add_fetch(&f.seq, 1, __ATOMIC_RELEASE); // even: done
++}
++
+ size_t pageAlign(size_t size) {
+     return (size + PageSize - 1) & ~(PageSize - 1);
+ }
+@@ -969,6 +1014,9 @@ Result prepareConfig(void* opaque, HbloaderConfigInput* out) {
+     out->is_application = 1;
+     out->notice = notice;
+     out->notice_size = sizeof(notice);
++    // Each program's frame rate starts from nothing, in the loader's counter
++    resetFrameCounter();
++    out->frame_counter = reinterpret_cast<u64>(&g_frame_counter);
+     return 0;
+ }
+ 
+diff --git a/switch2/config.c b/switch2/config.c
+index 3dd9281..a906185 100644
+--- a/switch2/config.c
++++ b/switch2/config.c
+@@ -55,19 +55,24 @@ int hbloaderSwitch2BuildConfig(const HbloaderConfigInput *input,
+         {HBLOADER_ENTRY_OVERRIDE_SERVICE, 0,
+          {HBLOADER_FSP_LDR_NAME, input->fs_ldr_handle}},
+         {HBLOADER_ENTRY_MODULES, 0, {input->modules_info, 0}},
++        {HBLOADER_ENTRY_FRAME_COUNTER, 0,
++         {input->frame_counter, HBLOADER_FRAME_COUNTER_VERSION}},
+         {HBLOADER_ENTRY_END,
+          0,
+          {(uint64_t)(uintptr_t)input->notice, input->notice_size}},
+     };
+     /* As upstream, a service override is passed only for a session the
+      * loader holds; the entries after it move up and END stays last. The
+-     * module entry is passed only for a dynamically linked program. */
++     * module entry is passed only for a dynamically linked program, and the
++     * frame counter only when the loader has one. */
+     size_t count = 0;
+     for (size_t i = 0; i < HBLOADER_CONFIG_ENTRY_COUNT; ++i) {
+         if (built[i].key == HBLOADER_ENTRY_OVERRIDE_SERVICE && !built[i].value[1])
+             continue;
+         if (built[i].key == HBLOADER_ENTRY_MODULES && !built[i].value[0])
+             continue;
++        if (built[i].key == HBLOADER_ENTRY_FRAME_COUNTER && !built[i].value[0])
++            continue;
+         entries[count++] = built[i];
+     }
+     while (count < HBLOADER_CONFIG_ENTRY_COUNT)
+diff --git a/switch2/config.h b/switch2/config.h
+index 3d2fc2d..ff1fa03 100644
+--- a/switch2/config.h
++++ b/switch2/config.h
+@@ -15,7 +15,7 @@ typedef struct HbloaderConfigEntry {
+ } HbloaderConfigEntry;
+ 
+ enum {
+-    HBLOADER_CONFIG_ENTRY_COUNT = 19,
++    HBLOADER_CONFIG_ENTRY_COUNT = 20,
+     HBLOADER_ENTRY_MAIN_THREAD = 1,
+     HBLOADER_ENTRY_NEXT_LOAD = 2,
+     HBLOADER_ENTRY_OVERRIDE_HEAP = 3,
+@@ -37,6 +37,12 @@ enum {
+      * program, for the runtime library that the loader enters. Value[0] is
+      * the address of a DynlinkLoadInfo. */
+     HBLOADER_ENTRY_MODULES = 0x4f4d4f44,
++    /* kaiHEN: the loader's frame counter ('OFPS'), for Status Monitor's FPS
++     * of homebrew. Value[0] is its address, Value[1] its version (2). A
++     * library that knows the key counts the pictures the program presents
++     * there; any other ignores it (not mandatory). */
++    HBLOADER_ENTRY_FRAME_COUNTER = 0x4f465053,
++    HBLOADER_FRAME_COUNTER_VERSION = 2,
+     HBLOADER_ENTRY_END = 0,
+     HBLOADER_ENTRY_MANDATORY = 1,
+     HBLOADER_APPLET_TYPE_LIBRARY_APPLET = 2,
+@@ -77,6 +83,8 @@ typedef struct HbloaderConfigInput {
+     uint8_t is_application;
+     /* The DynlinkLoadInfo of a dynamically linked program, or 0. */
+     uint64_t modules_info;
++    /* The loader's frame counter, or 0 (no entry). */
++    uint64_t frame_counter;
+     const char *notice;
+     size_t notice_size;
+ } HbloaderConfigInput;

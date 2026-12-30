@@ -28,6 +28,7 @@ namespace {
 using ounce::closeHandle;
 
 constexpr u32 MigrationServiceSpace = 1;
+constexpr u64 MulticoreProgramId = 0x0400000000000012ull;
 constexpr u64 ReleaseTimeoutNs = 5000000000ull;
 
 /// The handles that the plugin keeps from the bootstrap's AdoptHandles.
@@ -149,6 +150,22 @@ Result serveBootstrapRequest(Handle session, Handle* release_event, bool* adopte
     return R_FAILED(send_rc) ? send_rc : rc;
 }
 
+/// Serves requests on an already-accepted handoff session until AdoptHandles
+/// succeeds or fails.
+Result serveBootstrapSession(Handle session, Handle* release_event) {
+    for (;;) {
+        s32 index = -1;
+        Result rc = svcReplyAndReceive(&index, &session, 1, INVALID_HANDLE, UINT64_MAX);
+        if (R_FAILED(rc))
+            return rc;
+
+        bool adopted = false;
+        rc = serveBootstrapRequest(session, release_event, &adopted);
+        if (R_FAILED(rc) || adopted)
+            return rc;
+    }
+}
+
 /// Accepts the bootstrap's connection to mig:usr and serves it until the
 /// bootstrap has sent AdoptHandles. The session stays open, so that the
 /// bootstrap can receive the reply; the caller closes it.
@@ -201,6 +218,40 @@ Result receiveThroughMigrationService() {
     return rc;
 }
 
+/// Claims the unnamed handoff session from FS's LayeredFS broker using the
+/// program's native fsp-srv client permission, then runs AdoptHandles on it.
+Result receiveThroughFsBroker() {
+    Service fs = {};
+    Result rc = smGetService(&fs, "fsp-srv");
+    if (R_FAILED(rc))
+        return rc;
+
+    Handle session = INVALID_HANDLE;
+    rc = pluginTakeHandoff(&fs, &session);
+    serviceClose(&fs);
+    if (R_FAILED(rc))
+        return rc;
+
+    Handle release_event = INVALID_HANDLE;
+    rc = serveBootstrapSession(session, &release_event);
+    if (R_SUCCEEDED(rc))
+        rc = svcWaitSynchronizationSingle(release_event, ReleaseTimeoutNs);
+    closeHandle(&session);
+    closeHandle(&release_event);
+    return rc;
+}
+
+struct StackBounceContext {
+    int (*entry)(void*);
+    void* context;
+    int result;
+};
+
+void stackBounceThreadMain(void* argument) {
+    auto* state = static_cast<StackBounceContext*>(argument);
+    state->result = state->entry(state->context);
+}
+
 /// Installs the bootstrap's SM session and FS root for later service use.
 Result installReceivedServices() {
     smAddOverrideHandle(smEncodeName("sm:"), g_received.sm_session);
@@ -211,13 +262,17 @@ Result installReceivedServices() {
 } // namespace
 
 Result pluginRuntimeInitialize(Handle* out_ready_event) {
+    u64 program_id = 0;
+    const bool use_fs_broker =
+        R_SUCCEEDED(svcGetInfo(&program_id, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0)) &&
+        program_id == MulticoreProgramId;
+
     Result rc = smInitialize();
     if (R_FAILED(rc))
         return rc;
 
-    rc = receiveThroughMigrationService();
-    // mig:usr was registered with the plugin's own SM session. Close it
-    // before the bootstrap's session replaces it.
+    rc = use_fs_broker ? receiveThroughFsBroker() : receiveThroughMigrationService();
+    // Close the plugin's native SM session before HEN's SM proxy replaces it.
     smExit();
 
     if (R_SUCCEEDED(rc))
@@ -241,6 +296,45 @@ Result pluginRuntimeInitializeWithService(Handle* out_ready_event,
     else
         g_publish_service = false;
     return rc;
+}
+
+int pluginRunWithStack(int (*entry)(void* context), void* context,
+                       size_t stack_size) {
+    if (!entry)
+        return static_cast<int>(MAKERESULT(Module_Libnx, LibnxError_BadInput));
+
+    size_t target = stack_size ? stack_size : KAIHEN_PLUGIN_DEFAULT_STACK_SIZE;
+    if (target > SIZE_MAX - 0xfffu)
+        return static_cast<int>(MAKERESULT(Module_Libnx, LibnxError_BadInput));
+    target = (target + 0xfffu) & ~size_t(0xfffu);
+
+    MemoryInfo stack_info = {};
+    u32 page_info = 0;
+    if (R_SUCCEEDED(svcQueryMemory(&stack_info, &page_info,
+                                   reinterpret_cast<u64>(&stack_info))) &&
+        stack_info.size >= target) {
+        return entry(context);
+    }
+
+    s32 priority = 0x2c;
+    svcGetThreadPriority(&priority, CUR_THREAD_HANDLE);
+
+    StackBounceContext bounce = {entry, context, 0};
+    Thread worker = {};
+    Result rc = threadCreate(&worker, stackBounceThreadMain, &bounce, nullptr,
+                             target, priority, -2);
+    if (R_FAILED(rc))
+        return static_cast<int>(rc);
+
+    rc = threadStart(&worker);
+    if (R_FAILED(rc)) {
+        threadClose(&worker);
+        return static_cast<int>(rc);
+    }
+
+    threadWaitForExit(&worker);
+    threadClose(&worker);
+    return bounce.result;
 }
 
 void pluginRuntimeExit(void) {

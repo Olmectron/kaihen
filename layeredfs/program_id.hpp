@@ -16,10 +16,22 @@ inline constexpr bool isApplicationProgramId(std::uint64_t program_id) {
     return (space == 0x01 || space == 0x04) && id >= 0x10000;
 }
 
+/// Whether LayeredFS may serve a program's code from the SD card. That is
+/// every program in the 01 and 04 namespaces: games, system programs and
+/// applets. The programs in package2 (FS, Loader, NCM, PM, SM and boot)
+/// have IDs there as well, but Loader never mounts their code.
+inline constexpr bool isCodeFsProgramId(std::uint64_t program_id) {
+    const std::uint64_t space = program_id >> 56;
+    return space == 0x01 || space == 0x04;
+}
+
 static_assert(isApplicationProgramId(0x0400486024dec000));
 static_assert(isApplicationProgramId(0x0100b8e016f76000));
 static_assert(!isApplicationProgramId(0x0400000000000000)); // FS
 static_assert(!isApplicationProgramId(0x010000000000100d)); // a system applet
 static_assert(!isApplicationProgramId(0x0200000000010000));
+static_assert(isCodeFsProgramId(0x0400486024dec000));
+static_assert(isCodeFsProgramId(0x0400000000000036)); // creport
+static_assert(!isCodeFsProgramId(0x0200000000010000));
 
 } // namespace LayeredFs

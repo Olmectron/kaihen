@@ -1,6 +1,7 @@
 # LayeredFS
 
 kaiHEN loads game mods from the SD card, in a layout like Atmosphère's.
+System programs can have code mods too.
 HEN sets this up each time it starts; no plugin is needed. kaiHEN reads
 only the `kaihen/` folders below, never `atmosphere/`.
 
@@ -16,6 +17,12 @@ digits set to `000`:
   Atmosphère's folder uses, is `0100f2c0115b6000`.
 - A Switch 1 game without a Switch 2 Edition runs with its Switch 1 title
   ID, which starts with `01`: the same folder name as Atmosphère's.
+
+A system program's or applet's folder is named after its whole program ID:
+`creport`'s is `0400000000000036`. Only its code can be replaced:
+`exefs/`, `exefs.nsp` and the IPS patches below apply, and RomFS mods are for
+games only. A file in `exefs/` can also add a code file that the program does
+not have.
 
 To find a game's folder, launch the game once and read
 `sdmc:/kaihen/layeredfs/status.txt`. Its last line names the folder that
@@ -44,7 +51,7 @@ Patches named by build ID work as in Atmosphère:
 
 | Path | Effect |
 | --- | --- |
-| `sdmc:/kaihen/exefs_patches/<name>/<build-id>.ips` | Patches every game code file (NSO) with that build ID. A replacement in `exefs/` takes precedence. A code file stored with ZBIC compression is not patched. |
+| `sdmc:/kaihen/exefs_patches/<name>/<build-id>.ips` | Patches every game or system program code file (NSO) with that build ID. A replacement in `exefs/` takes precedence. A code file stored with ZBIC compression is not patched. |
 | `sdmc:/kaihen/nro_patches/<name>/<build-id>.ips` | Patches every NRO with that build ID when it is loaded. |
 
 A patch's file name is the build ID in hex, followed by `.ips` or `.ips32`
@@ -55,7 +62,8 @@ is any folder name, so each patch set can have its own folder.
 
 Mods are read when a game launches. Close the game, change its mods, and
 launch it again; HEN does not need to restart. NRO patches are read each
-time an NRO loads.
+time an NRO loads. A system program's code mods are read each time it
+starts.
 
 ## Turning mods off and checking them
 
@@ -93,7 +101,9 @@ the game's mods (`prepareCodeFsHomebrewMount`). `rtld` runs first, so the
 process starts in nx-hbloader, with the game's own signed `main.npdm`. HEN
 clears the record once the process exists.
 
-The folder ID is `contentsFolderId` in `storage_bindings.cpp`. Besides
+A game's folder ID is `contentsFolderId` in `storage_bindings.cpp`. For code
+mounts, `formatLoosePath` in `codefs_mount.cpp` names a game's folder the
+same way and a system program's after its whole ID. Besides
 `disabled` and `status.txt`, `/kaihen/layeredfs/` holds `cache/`, each live
 view's metadata, which HEN empties at boot. Homebrew can read LayeredFS's
 state with `henGetLayeredFsStatus`.
@@ -113,13 +123,24 @@ must match. It then:
    there, maps it executable and runs its self-test
    (`layeredfsMappedSelfTest`);
 3. moves the entries to the mapped image and installs the RomFS open and
-   release hooks and the CodeFS hooks (`codefs_hooks`).
+   release hooks and the CodeFS hooks (`codefs_hooks`), then the handoff
+   hook that multi-core plugins start through (`handoff_broker`). Both FS
+   builds of 23.0.1 have one. The build without the exFAT driver has no 48
+   free bytes in a row for it, so its spans sit in the free halves of three
+   CodeFS continuation slots (`gateway_tail` in `fs_plan.hpp`).
 
 HEN prepares a title's view while PM holds its launch, stages it in FS heap
 as an immutable context and asks an FS worker to publish it through the
 mailbox in `ResidentRoot`. Storages opened afterwards are bound to that view
 (`storage_bindings`, `romfs_mount_bindings`, `codefs_bindings`) and keep it
 until their final release.
+
+Every RomFS open in the system reaches the open hook, so it first asks
+whether any published view can serve the owning program at all
+(`hasMountForProgram`, the rule `bindStorage` binds by). An open for a
+program with no view of its own, such as a library applet, the HOME menu or
+another title, returns there, before the hook calls anything of FS's back
+from inside FS's own open continuation.
 
 ## RomFS views
 
@@ -170,7 +191,8 @@ view takes, in order of precedence, a loose file, a stub that hides the
 name, a member of `exefs.nsp`, and the native file (`codefs_view.cpp`).
 `main.npdm` comes from the game, because Loader checks its signature. A
 loose one is taken only when its ACID and ACI0 are the native file's
-(`signed_policy.cpp`).
+(`signed_policy.cpp`). A system program's view is built the same way from
+its own folder.
 
 Switch 2's Loader loads `subsdk0`, `subsdk1` and so on up to the first one
 that is missing, so a module in a later slot would never load. The view
@@ -179,12 +201,20 @@ slots, and the mod's take the lowest free ones, in the order of their own
 numbers (`codefs_view.cpp`). With a game that has `subsdk0`, a mod's
 `subsdk9` is served as `subsdk1`. Its file keeps its name on the SD card.
 
-With `[modules] attach` on (`../hen/README.md`), the view of a 64-bit Switch 2
+With `[modules] attach` on (`../hen/README.md`), the view of a 64-bit
 game also gets kaiHEN's attach module, `sdmc:/kaihen/bin/attach/subsdk`, in
 the next free slot after the game's and the mod's modules (`../attach/`).
-Such a game then has a view even without mods. HEN writes the setting and
-the games that override it into the resident's binding table before it
-turns forwarding on.
+After it come the modules of the folders that plugins asked HEN for, while there
+are free slots (`../attach/README.md`). Such a game then has a view even without
+mods. HEN writes the setting and the games that override it into the
+resident's binding table before it turns forwarding on, and those folders
+whenever a plugin asks or ends.
+
+With `[modules] creport` on, LayeredFS serves kaiHEN's creport replacement
+(`sdmc:/kaihen/bin/creport/rtld`, `../creport/`) as `creport`'s `rtld`. An
+`rtld` from `creport`'s own `exefs/` or `exefs.nsp` takes precedence.
+`creport` then has a view even without mods. HEN writes the setting into the
+binding table along with `[modules] attach`.
 
 The view is bound to that CodeFS object (`codefs_bindings`) until its final
 release. A package member is a window into `exefs.nsp`
@@ -207,7 +237,7 @@ at the next mount.
 - Staged code, gateways and mappings stay in FS until the FS process exits,
   because an FS worker may still be running in them. Restoring the entry
   branches does not prove quiescence.
-- The built-in image must fit its eight code pages (32768 bytes,
+- The built-in image must fit its nine code pages (36864 bytes,
   `BUILTIN_CODE_SIZE`); the build
   checks this.
 

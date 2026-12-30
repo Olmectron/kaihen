@@ -73,10 +73,13 @@ struct CodeFsScanResult {
 
 /// Scans a flat FS-owned directory. `scratch` keeps the 0x310-byte record off
 /// the FS worker's stack. `out_count` changes only after end-of-directory.
+/// It lists files, and a nested directory is an error; with `skip_directories`
+/// nested directories are left out instead.
 CodeFsScanResult scanCodeFsDirectory(void* filesystem, const char* path,
                                      const CodeFsDirectoryMethods& methods,
                                      CodeFsDirectoryEntry* scratch,
                                      CodeFsScannedFile* files, size_t capacity,
-                                     size_t* out_count);
+                                     size_t* out_count,
+                                     bool skip_directories = false);
 
 } // namespace LayeredFs

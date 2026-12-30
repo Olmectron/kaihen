@@ -3,6 +3,11 @@
 /bootstrap/build/
 /libkaihen/build/
 /attach/build/
+/creport/build/
+/sdout/
+/build/
+/sdout.zip
+.DS_Store
 /standin/build/
 /standin/build-sdprobe/
 /standin/build-diag*/

@@ -84,9 +84,10 @@ bool hiddenNatively(const CodeFsMountWorkspace& workspace, const char* path,
     return !entry && name && existedNatively(workspace, name);
 }
 
-/// The SD path of kaiHEN's attach module, into the slot's open path.
-bool makeModuleFilePath(CodeFsBinding* slot) {
-    const char* const path = slot->workspace.module_path;
+/// The SD path of kaiHEN's attach module or a plugin's, into the slot's open
+/// path.
+bool makeModuleFilePath(CodeFsBinding* slot, uint32_t module) {
+    const char* const path = slot->workspace.module_paths[module];
     size_t length = 0;
     for (; path[length]; length++) slot->open_path[length] = path[length];
     slot->open_path[length] = '\0';
@@ -155,7 +156,7 @@ extern "C" void layeredfsObserveCodeFsMount(
     if (result || !output || !output->value || !*output->value ||
         !layeredfsSdFilesystem ||
         !layeredfsFsFileRead || !layeredfsCodeFsOpenFileOriginal ||
-        !isApplicationProgramId(requested_program_id)) return;
+        !isCodeFsProgramId(requested_program_id)) return;
 
     // The native mount returns the wrapper base through the output slot.
     // Its filesystem interface is at +8, like the qualified SD wrapper.
@@ -168,6 +169,8 @@ extern "C" void layeredfsObserveCodeFsMount(
     const bool homebrew =
         __atomic_load_n(&layeredfsCodeFsBindings->homebrew_program_id,
                         __ATOMIC_ACQUIRE) == requested_program_id;
+    if (!homebrew)
+        readCodeFsModuleFolders(layeredfsCodeFsBindings, &slot->workspace.module_folders);
     const CodeFsMountResult prepared = homebrew
         ? prepareCodeFsHomebrewMount(filesystem, layeredfsSdFilesystem,
                                      requested_program_id, fileMethods(),
@@ -176,7 +179,9 @@ extern "C" void layeredfsObserveCodeFsMount(
                              requested_program_id, fileMethods(),
                              directoryMethods(), &slot->workspace,
                              codeFsAttachesModule(layeredfsCodeFsBindings,
-                                                  requested_program_id));
+                                                  requested_program_id),
+                             &slot->workspace.module_folders,
+                             layeredfsCodeFsBindings->modules.creport != 0);
     publishCodeFsBinding(slot,
         prepared.status == CodeFsMountStatus::Ready &&
         slot->workspace.program_id == requested_program_id);
@@ -222,7 +227,7 @@ extern "C" uint32_t layeredfsOpenCodeFsFile(
                                     __ATOMIC_RELAXED)) {
         // A renumbered module keeps its own name on the SD card.
         const bool path_ready = entry->source == CodeFsSource::Module
-            ? makeModuleFilePath(slot)
+            ? makeModuleFilePath(slot, entry->source_index)
             : makeLooseFilePath(slot, lease.workspace->loose_specs[entry->source_index].name);
         if (path_ready) {
             void* replacement = nullptr;
@@ -368,6 +373,7 @@ extern "C" void layeredfsRetireCodeFsMount(void* object) {
     // The native release decremented the wrapper reference from one to zero
     // before reaching this branch. The interface is still intact until the
     // displaced load resumes the native destructor.
-    LayeredFs::retireCodeFsBinding(
-        layeredfsCodeFsBindings, static_cast<uint8_t*>(object) + 8);
+    uint8_t* const filesystem = static_cast<uint8_t*>(object) + 8;
+    LayeredFs::releaseCodeFsPackageDonor(layeredfsCodeFsBindings, filesystem);
+    LayeredFs::retireCodeFsBinding(layeredfsCodeFsBindings, filesystem);
 }

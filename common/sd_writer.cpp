@@ -15,6 +15,7 @@
  */
 
 #include <cstring>
+#include "result.hpp"
 #include "sd_writer.hpp"
 
 namespace {
@@ -37,10 +38,15 @@ Result openSdCardFileSystem(Handle root, FsFileSystem* out) {
     Service service = {};
     serviceCreate(&service, root);
     service.own_handle = false;
-    return serviceDispatch(&service, FsProxyCommand_OpenSdCardFileSystem,
+    R_TRY(serviceDispatch(&service, FsProxyCommand_OpenSdCardFileSystem,
         .out_num_objects = 1,
         .out_objects = &out->s,
-    );
+    ));
+    // Files opened on a domain share its session. FS has few sessions for the
+    // whole system and aborts when they run out. Without a domain, each file
+    // has a session of its own.
+    serviceConvertToDomain(&out->s);
+    return 0;
 }
 
 Result createSdParents(FsFileSystem* filesystem, const char* path) {

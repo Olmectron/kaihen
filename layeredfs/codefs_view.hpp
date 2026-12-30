@@ -36,7 +36,8 @@ enum class CodeFsSource : uint32_t {
     Loose,
     /// A member of the title's exefs.nsp.
     Package,
-    /// kaiHEN's attach module (CodeFsMountWorkspace::module_path).
+    /// kaiHEN's attach module, a plugin's or creport's rtld
+    /// (CodeFsMountWorkspace::module_paths).
     Module,
 };
 
@@ -46,7 +47,8 @@ struct CodeFsViewEntry {
     char name[CodeFsNameCapacity];
     uint64_t size;
     CodeFsSource source;
-    /// The entry's index in its loose or package list; zero for a native file.
+    /// The entry's index in its loose, package or module list; zero for a
+    /// native file.
     uint32_t source_index;
 };
 
@@ -92,13 +94,13 @@ CodeFsViewResult buildCodeFsView(const CodeFsViewSources& sources,
                                  size_t* out_count);
 
 /**
- * @brief Adds kaiHEN's attach module to a completed view, in the lowest
- *        subsdk slot that the game's and the mod's modules leave free, so it
- *        loads after them.
+ * @brief Adds kaiHEN's attach module or a plugin's to a completed view, in
+ *        the lowest subsdk slot that the modules already in it leave free, so
+ *        it loads after them.
  * @return false, with the view unchanged, when no slot or entry is free.
  */
 bool addCodeFsModule(CodeFsViewEntry* entries, size_t capacity, size_t* count,
-                     uint64_t size);
+                     uint64_t size, uint32_t source_index);
 
 /// Looks up a root-relative file path in the completed view.
 const CodeFsViewEntry* findCodeFsViewEntry(const CodeFsViewEntry* entries,

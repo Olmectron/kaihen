@@ -2,6 +2,7 @@
 // Copyright 2026 OunceHEN contributors
 #pragma once
 
+#include "handoff_broker.hpp"
 #include "overlay_map.hpp"
 #include "resident_entry.hpp"
 
@@ -121,6 +122,10 @@ struct ResidentRoot {
     const ResidentContext* fallback;
     // Serializes mailbox completion across FS workers.
     std::uint64_t processing;
+    // One-slot session-handle broker for multi-core plugins (handoff_broker.hpp).
+    HandoffBrokerState handoff;
+    // (nx2 fork: its words come after kaiHEN's own, so those stay where
+    // kaiHEN has them.)
     // (nx2 fork, diagnostics) Zero, or the address of a ReadDiag
     // (usb_mailbox.hpp) that HEN has mapped and set up: the reads in flight
     // are then noted there.
@@ -134,6 +139,9 @@ struct ResidentRoot {
     std::uint64_t image_path;
     std::uint64_t image_files[2];
 };
+// (nx2 fork) The root lies near the end of a page, before the probe's words
+// (hen's VersionRootOffset and VersionRootEnd): it may not grow past 0xa0.
+static_assert(sizeof(ResidentRoot) <= 0xa0);
 
 // Diagnostic forwarding does not publish a new context, so it can reserve
 // this bit in the otherwise unused mailbox result word.

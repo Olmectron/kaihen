@@ -143,6 +143,79 @@ Result removeOpenEntryHooks(Service* ro, OpenHooks* hooks) {
     return 0;
 }
 
+Result installHandoffHook(Service* ro, Handle fs_process, const FsPlan& plan,
+                          u64 fs_text_base, u64 resident_entry,
+                          HandoffHook* hook) {
+    if (!ro || fs_process == INVALID_HANDLE || !fs_text_base ||
+        !resident_entry || !hook || hook->count || hook->entry_may_be_visible)
+        return UnexpectedState;
+
+    const FsContinuationHook& target = plan.handoff_hook.hook;
+    if (!target.target)
+        return MAKERESULT(Module_Libnx, LibnxError_NotFound);
+
+    u8 observed[sizeof(plan.handoff_hook.signature)] = {};
+    Result rc = ouncehenReadFsCode(ro, fs_process,
+                                   fs_text_base + target.target,
+                                   observed, sizeof(observed));
+    if (R_FAILED(rc))
+        return rc;
+    if (std::memcmp(observed, plan.handoff_hook.signature, sizeof(observed)))
+        return UnexpectedState;
+
+    u8 gateway[sizeof(target.gatewayImage)] = {};
+    std::memcpy(gateway, target.gatewayImage, sizeof(gateway));
+    std::memcpy(gateway + target.gatewayTargetOffset,
+                &resident_entry, sizeof(resident_entry));
+
+    const u8 zero[16] = {};
+    for (unsigned span = 0; span < 2 && R_SUCCEEDED(rc); span++) {
+        rc = installSpan(ro, fs_process,
+                         fs_text_base + (span ? plan.handoff_hook.gatewayTail()
+                                              : target.gateway),
+                         zero, gateway + span * sizeof(zero), sizeof(zero),
+                         true, hook);
+    }
+    if (R_SUCCEEDED(rc)) {
+        rc = installSpan(ro, fs_process,
+                         fs_text_base + target.continuation, zero,
+                         target.continuationImage,
+                         sizeof(target.continuationImage), true, hook);
+    }
+    if (R_FAILED(rc)) {
+        while (hook->count) {
+            OuncehenCodePatch& patch = hook->patches[hook->count - 1];
+            const Result restore = ouncehenRemoveFsCodePatch(ro, &patch);
+            if (R_FAILED(restore))
+                return restore;
+            hook->count--;
+        }
+        return rc;
+    }
+
+    rc = installSpan(ro, fs_process, fs_text_base + target.target,
+                     target.original, target.entryPatch,
+                     sizeof(target.original), false, hook);
+    if (R_FAILED(rc) && hook->count > 3) {
+        const Result restore = removeHandoffEntryHook(ro, hook);
+        return R_FAILED(restore) ? restore : rc;
+    }
+    return rc;
+}
+
+Result removeHandoffEntryHook(Service* ro, HandoffHook* hook) {
+    if (!ro || !hook || hook->count < 3 || hook->count > 4)
+        return UnexpectedState;
+    while (hook->count > 3) {
+        OuncehenCodePatch& patch = hook->patches[hook->count - 1];
+        const Result result = ouncehenRemoveFsCodePatch(ro, &patch);
+        if (R_FAILED(result))
+            return result;
+        hook->count--;
+    }
+    return 0;
+}
+
 Result switchToMappedHooks(Service* ro, Handle fs_process, const FsPlan& plan,
                            u64 fs_text_base, u64 mapped_base,
                            const MappedEntryOffsets& offsets,

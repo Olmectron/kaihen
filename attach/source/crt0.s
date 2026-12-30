@@ -26,7 +26,19 @@ __module_start:
     b .
     .word __nx_mod0 - __module_start
 
+// MOD0 has the same fields as the SDK's own modules. After the module object
+// come three ranges: RELRO (empty here), the module's name and its build ID
+// note. The game's SDK reads them when it walks the loaded modules. The SDK's
+// modules have their SDK version right after the ranges. attach has zeros
+// there and past it, 64 bytes after the module object in all.
 .section ".rodata.mod0", "a"
+.align 2
+__module_name:
+    .word 0
+    .word __module_name_end - __module_name_start
+__module_name_start:
+    .ascii "kaihen_attach"
+__module_name_end:
 .align 2
 __nx_mod0:
     .ascii "MOD0"
@@ -36,3 +48,12 @@ __nx_mod0:
     .word __eh_frame_hdr_start__ - __nx_mod0
     .word __eh_frame_hdr_end__ - __nx_mod0
     .word kaihenModuleObject - __nx_mod0
+    .word 0
+    .word 0
+    .word __module_name - __nx_mod0
+    .word __module_name_end - __nx_mod0
+    .word __note_build_id_start__ - __nx_mod0
+    .word __note_build_id_end__ - __nx_mod0
+    .rept 10
+    .word 0
+    .endr

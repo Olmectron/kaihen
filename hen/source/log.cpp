@@ -11,13 +11,13 @@
 
 namespace {
 
-constexpr size_t BufferSize = 0x8000;
-constexpr size_t KeepOnOverflow = 0x4000;
 constexpr size_t PendingSize = 0x4000;
 constexpr size_t ThreadStackSize = 0x8000;
+/// A log larger than this when HEN first writes to it is started afresh, so
+/// that it cannot grow without bound over many boots.
+constexpr u64 MaxLogSize = 0x100000;
+constexpr char LogPath[] = "/kaihen/hen-log.txt";
 
-char g_buffer[BufferSize + 1] = {};
-size_t g_length = 0;
 char g_pending[PendingSize] = {};
 size_t g_pending_length = 0;
 Mutex g_mutex;
@@ -32,15 +32,6 @@ alignas(0x1000) u8 g_sd_thread_stack[ThreadStackSize] = {};
 void appendLocked(const char* text, size_t length) {
     if (!length)
         return;
-    if (g_length + length > BufferSize) {
-        const size_t keep = g_length > KeepOnOverflow ? KeepOnOverflow : g_length;
-        std::memmove(g_buffer, g_buffer + g_length - keep, keep);
-        g_length = keep;
-    }
-    std::memcpy(g_buffer + g_length, text, length);
-    g_length += length;
-    g_buffer[g_length] = '\0';
-
     // The SD writer consumes this bounded queue; the HEN main thread never
     // opens or writes the log file.
     if (g_pending_length + length > PendingSize) {
@@ -58,6 +49,7 @@ void appendLocked(const char* text, size_t length) {
 /// thread takes a snapshot, writes it, flushes, commits and closes the file.
 /// It never touches the network, so a dead link cannot block HEN.
 void sdThread(void*) {
+    bool first_write = true;
     for (;;) {
         svcSleepThread(2000000000ull);
         if (!g_sd || g_filesystem_root == INVALID_HANDLE)
@@ -76,7 +68,11 @@ void sdThread(void*) {
             continue;
 
         SdAppendFile file;
-        Result rc = file.open(g_filesystem_root, "/kaihen/hen-log.txt", false);
+        Result rc = file.open(g_filesystem_root, LogPath, false);
+        if (R_SUCCEEDED(rc) && first_write && file.size() > MaxLogSize)
+            rc = file.open(g_filesystem_root, LogPath, true);
+        if (R_SUCCEEDED(rc))
+            first_write = false;
         if (R_SUCCEEDED(rc))
             rc = file.write(chunk, length);
         if (R_SUCCEEDED(rc))
@@ -101,15 +97,16 @@ void sdThread(void*) {
 namespace hen {
 
 void logConfigure(Handle filesystem_root, bool sd) {
+    g_sd = sd;
     if (g_filesystem_root == INVALID_HANDLE && filesystem_root != INVALID_HANDLE) {
         g_filesystem_root = filesystem_root;
         mutexInit(&g_mutex);
         g_ready = true;
-        g_time_ready = R_SUCCEEDED(timeInitialize());
-        if (!g_time_ready)
+        // time:u only for the log's timestamps, so only while it is on
+        g_time_ready = sd && R_SUCCEEDED(timeInitialize());
+        if (sd && !g_time_ready)
             hen::logWrite("time:u unavailable; timestamps use the boot tick");
     }
-    g_sd = sd;
 
     if (g_sd && !g_sd_thread_started) {
         g_sd_thread_started = true;
@@ -125,7 +122,8 @@ void logConfigure(Handle filesystem_root, bool sd) {
 }
 
 void logWrite(const char* format, ...) {
-    if (!g_ready)
+    // Nothing is kept while the log is off ([log] sd = 0, the default).
+    if (!g_ready || !g_sd)
         return;
     char line[256] = {};
     va_list args;

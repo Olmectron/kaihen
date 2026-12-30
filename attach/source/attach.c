@@ -29,6 +29,7 @@
 #include <switch/types.h>
 #include <switch/result.h>
 #include <switch/sf/service.h>
+#include <switch/kernel/svc.h>
 #include <kaihen/protocol.h>
 
 /// rtld keeps its record of this module here; MOD0 points at it.
